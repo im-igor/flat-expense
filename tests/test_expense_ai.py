@@ -60,7 +60,7 @@ def test_quick_draft_review_edit_restart_confirm_and_replay(
         chat.client = restarted
         chat.send("/start")
         assert "4500" in chat.last["messages"][0]["text"].replace(" ", "")
-        saved = chat.click("Подтвердить")
+        saved = chat.click("Распределить позже")
         assert (
             restarted.post(
                 "/internal/telegram/update", headers=headers, json=chat.last_update
@@ -95,7 +95,7 @@ def test_fast_input_does_not_call_model(client, headers, category):
     chat.send("100 штукатурка")
     chat.click("Ремонт")
     chat.click("Работы")
-    chat.click("Подтвердить")
+    chat.click("Распределить позже")
     ai.suggest.assert_not_called()
     assert len(client.get("/v1/expenses", headers=headers).json()) == 1
 
@@ -117,7 +117,7 @@ def test_wizard_ai_category_can_be_overridden(client, headers, category):
     chat.click("Изменить категорию")
     chat.click("Ремонт")
     chat.click("Черновые материалы")
-    chat.click("Подтвердить")
+    chat.click("Распределить позже")
     record = client.get("/v1/expenses", headers=headers).json()[0]
     assert record["amount"] == "100.00"  # classifier cannot replace entered money
     assert record["category"].endswith("Черновые материалы")
@@ -131,9 +131,9 @@ def test_quick_entry_marks_matching_plan_payment_for_web_review(client, headers,
     chat = Chat(client, headers)
     chat.send("100000 аванс за двери")
     preview = chat.click("Подходит: Ремонт → Работы")
-    assert "перетащите оплату" in preview["messages"][0]["text"]
+    assert "распределите расход" in preview["messages"][0]["text"]
     ai.suggest.assert_not_called()
-    chat.click("Подтвердить")
+    chat.click("Распределить позже")
     expense = client.get("/v1/expenses", headers=headers).json()
     assert len(expense) == 1 and expense[0]["needs_review"] is True
     saved = client.get(f"/v1/plans/{plan['id']}", headers=headers).json()
@@ -189,7 +189,7 @@ def test_invalid_quick_replacement_preserves_existing_draft(client, headers, cat
     assert "Выберите категорию" in chat.last["messages"][0]["text"]
     chat.click("Ремонт")
     chat.click("Работы")
-    chat.click("Подтвердить")
+    chat.click("Распределить позже")
     record = client.get("/v1/expenses", headers=headers).json()[0]
     assert record["amount"] == "3731.15"
     assert record["description"] == "Штукатурка"

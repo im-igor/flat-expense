@@ -212,23 +212,28 @@ def test_web_editor_supports_inline_categories_without_purchase_links(browser):
     assert "Оплаты по этой покупке" not in asset
 
 
-def test_ledger_supports_reviewing_bot_expenses_with_drag_and_drop(browser):
+def test_browser_can_assign_expense_and_open_history(browser):
     browser.get("/")
-    asset = browser.get("/assets/app.js").text
-    css = browser.get("/assets/style.css").text
-    assert "needs_review" in asset
-    assert "resolve-expense-review" in asset
-    assert "apply-to-plan" in asset
-    assert "dragstart" in asset and "plan-drop-target" in asset
-    assert "needs-review-row" in css
-
-
-def test_ledger_can_edit_total_paid_amount_of_a_plan(browser):
-    browser.get("/")
-    asset = browser.get("/assets/app.js").text
-    assert "edit-plan-paid-amount" in asset
-    assert "/paid-amount" in asset
-    assert "Ноль отменит все внесённые оплаты" in asset
+    category = browser.post("/v1/categories", headers=WRITE, json={"name": "Работы"}).json()
+    expense = browser.post(
+        "/v1/expenses",
+        headers={**WRITE, "Idempotency-Key": "inbox"},
+        json={
+            "amount": "50",
+            "paid_on": "2026-12-01",
+            "category_id": category["id"],
+            "description": "Аванс",
+        },
+    ).json()
+    assert expense["needs_review"]
+    plan = browser.post(
+        "/v1/expenses/" + expense["id"] + "/new-plan",
+        headers={**WRITE, "Idempotency-Key": "assign"},
+        json={"version": expense["version"]},
+    ).json()
+    history = browser.get("/v1/plans/" + plan["id"] + "/expenses").json()
+    assert len(history) == 1 and history[0]["id"] == expense["id"]
+    assert not history[0]["needs_review"]
 
 
 def test_ledger_has_quick_plan_finalization(browser):
@@ -293,34 +298,17 @@ def test_ledger_can_filter_past_unpaid_plans_and_show_their_total(browser):
 def test_ledger_shows_paid_values_missing_budgets_and_filtered_summary(browser):
     browser.get("/")
     asset = browser.get("/assets/app.js").text
-    assert (
-        "total.plan+=cents(row.item.planned_amount);total.fact+=amount;total.paid+=amount" in asset
-    )
-    assert "editableValue('expense',item,'planned_amount'" in asset
-    assert (
-        "planned_amount:moneyInput($('#planned_amount').value)||moneyInput($('#amount').value,true)"
-        in asset
-    )
-    assert "if(!plannedTouched)planned.value=amount.value" in asset
     assert "budget-missing-cell" in asset
     assert "function ledgerSummary(rows)" in asset
     assert "function ledgerBalance(rows)" in asset
     assert "Оплачено до сегодня" in asset
     assert "Экономия" in asset and "Перерасход" in asset
-    assert "['paid','finalized'].includes(row.item.payment_status)" in asset
+    assert "['paid','overpaid','finalized'].includes(row.item.payment_status)" in asset
     assert "Итоги отображённых строк" in asset
     assert 'id="ledger-loan"' in asset
     assert "LOAN_CATEGORY_ID" in asset
     assert "ledger-type" not in asset
     assert "<th>Дата</th><th>Категория 1</th><th>Категория 2</th><th>Описание</th>" in asset
-
-
-def test_finalized_plan_uses_the_paid_status_and_row_style(browser):
-    browser.get("/")
-    asset = browser.get("/assets/app.js").text
-    assert "if (['paid','finalized'].includes(plan.payment_status)) return '<span class=\"badge paid\">Оплачено</span>';" in asset
-    assert "const closed=['paid','finalized'].includes(item.payment_status);" in asset
-    assert "closed?'paid-row':''" in asset
 
 
 def test_documents_from_telegram_open_a_distribution_dialog(browser):

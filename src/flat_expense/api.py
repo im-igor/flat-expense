@@ -22,11 +22,11 @@ from flat_expense.schemas import (
     ExpenseApplyToPlanIn,
     ExpenseEdit,
     ExpenseIn,
+    ExpenseNewPlanIn,
     LoanRateIn,
     PlanDueMonthBulkEdit,
     PlanEdit,
     PlanIn,
-    PlanPaidAmountEdit,
     PlanPaymentIn,
     VersionIn,
 )
@@ -221,8 +221,16 @@ def create_app(config: Settings | None = None, sessions=None):
             raise HTTPException(422, "Укажите Idempotency-Key.")
         content = await document_body(request)
         return store_document(
-            db, owner, idempotency_key, filename, note, "web", "expense", identifier,
-            document_type(request), content,
+            db,
+            owner,
+            idempotency_key,
+            filename,
+            note,
+            "web",
+            "expense",
+            identifier,
+            document_type(request),
+            content,
         )
 
     @app.post("/v1/expenses")
@@ -256,10 +264,23 @@ def create_app(config: Settings | None = None, sessions=None):
             lambda: s.update_expense(db, owner, identifier, data, data.version),
         )
 
-    @app.post("/v1/expenses/{identifier}/resolve-review")
-    def resolve_expense_review(
+    @app.get("/v1/expenses/{identifier}/suggestions")
+    def suggestions(identifier: str, owner=Depends(actor), db=Depends(session)):
+        expense = s.owned(db, Expense, owner, identifier)
+        return s.suggest_plans(
+            db,
+            owner,
+            expense.description,
+            expense.amount_minor,
+            expense.paid_on,
+            expense.category_id,
+            expense.plan_id,
+        )
+
+    @app.post("/v1/expenses/{identifier}/new-plan")
+    def create_from_expense(
         identifier: str,
-        data: VersionIn,
+        data: ExpenseNewPlanIn,
         idempotency_key: Annotated[str, Header()],
         owner=Depends(actor),
         db=Depends(session),
@@ -268,8 +289,8 @@ def create_app(config: Settings | None = None, sessions=None):
             db,
             owner,
             idempotency_key,
-            {"action": "expense.resolve_review", "id": identifier, **data.model_dump()},
-            lambda: s.resolve_expense_review(db, owner, identifier, data.version),
+            {"action": "expense.new_plan", "id": identifier, **data.model_dump(mode="json")},
+            lambda: s.plan_from_expense(db, owner, identifier, data.version, data.plan),
         )
 
     @app.post("/v1/expenses/{identifier}/apply-to-plan")
@@ -346,8 +367,16 @@ def create_app(config: Settings | None = None, sessions=None):
             raise HTTPException(422, "Укажите Idempotency-Key.")
         content = await document_body(request)
         return store_document(
-            db, owner, idempotency_key, filename, note, "web", "plan", identifier,
-            document_type(request), content,
+            db,
+            owner,
+            idempotency_key,
+            filename,
+            note,
+            "web",
+            "plan",
+            identifier,
+            document_type(request),
+            content,
         )
 
     @app.get("/v1/documents/inbox")
@@ -376,7 +405,12 @@ def create_app(config: Settings | None = None, sessions=None):
             db,
             owner,
             idempotency_key,
-            {"action": "document.attach", "id": identifier, "target_type": target_type, "target_id": target_id},
+            {
+                "action": "document.attach",
+                "id": identifier,
+                "target_type": target_type,
+                "target_id": target_id,
+            },
             lambda: s.attach_document(db, owner, identifier, target_type, target_id),
         )
 
@@ -393,14 +427,23 @@ def create_app(config: Settings | None = None, sessions=None):
             db,
             owner,
             idempotency_key,
-            {"action": "document.move", "id": identifier, "target_type": target_type, "target_id": target_id},
+            {
+                "action": "document.move",
+                "id": identifier,
+                "target_type": target_type,
+                "target_id": target_id,
+            },
             lambda: s.move_document(db, owner, identifier, target_type, target_id),
         )
 
     @app.get("/v1/documents/{identifier}/content")
     def document_content(identifier: str, owner=Depends(actor), db=Depends(session)):
         item = s.owned(db, Document, owner, identifier)
-        disposition = "inline" if item.content_type in {"application/pdf", "image/jpeg", "image/png", "image/webp"} else "attachment"
+        disposition = (
+            "inline"
+            if item.content_type in {"application/pdf", "image/jpeg", "image/png", "image/webp"}
+            else "attachment"
+        )
         encoded_name = quote(item.filename, safe="")
         return Response(
             item.content,
@@ -416,7 +459,10 @@ def create_app(config: Settings | None = None, sessions=None):
         db=Depends(session),
     ):
         return s.once(
-            db, owner, idempotency_key, {"action": "document.delete", "id": identifier},
+            db,
+            owner,
+            idempotency_key,
+            {"action": "document.delete", "id": identifier},
             lambda: s.delete_document(db, owner, identifier),
         )
 
@@ -472,26 +518,15 @@ def create_app(config: Settings | None = None, sessions=None):
                 data.paid_on,
                 data.version,
                 data.finalize,
+                data.description,
+                data.note,
             ),
         )
 
-    @app.post("/v1/plans/{identifier}/paid-amount")
-    def set_plan_paid_amount(
-        identifier: str,
-        data: PlanPaidAmountEdit,
-        idempotency_key: Annotated[str, Header()],
-        owner=Depends(actor),
-        db=Depends(session),
-    ):
-        return s.once(
-            db,
-            owner,
-            idempotency_key,
-            {"action": "plan.set_paid_amount", "id": identifier, **data.model_dump(mode="json")},
-            lambda: s.set_plan_paid_amount(
-                db, owner, identifier, s.minor(data.paid_amount), data.paid_on, data.version
-            ),
-        )
+    @app.get("/v1/plans/{identifier}/expenses")
+    def plan_expenses(identifier: str, owner=Depends(actor), db=Depends(session)):
+        s.owned(db, Plan, owner, identifier)
+        return s.list_expenses(db, owner, plan_id=identifier, limit=None)
 
     @app.post("/v1/plans/{identifier}/finalize")
     def finalize_plan(
@@ -518,7 +553,9 @@ def create_app(config: Settings | None = None, sessions=None):
         db=Depends(session),
     ):
         return s.once(
-            db, owner, idempotency_key,
+            db,
+            owner,
+            idempotency_key,
             {"action": "plan.reopen", "id": identifier, **data.model_dump()},
             lambda: s.reopen_plan(db, owner, identifier, data.version),
         )
@@ -631,8 +668,16 @@ def create_app(config: Settings | None = None, sessions=None):
             raise HTTPException(403, "Доступ запрещён.")
         content = await document_body(request)
         return store_document(
-            db, APP_SCOPE, idempotency_key, filename, note, source, None, None,
-            document_type(request), content,
+            db,
+            APP_SCOPE,
+            idempotency_key,
+            filename,
+            note,
+            source,
+            None,
+            None,
+            document_type(request),
+            content,
         )
 
     @app.get("/internal/telegram/cursor", dependencies=[Depends(authorize)])

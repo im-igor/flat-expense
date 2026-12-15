@@ -97,7 +97,9 @@ def month_range(start: date, end: date) -> list[date]:
 
 def owned(db: Session, model, owner: int, identifier: str, lock: bool = False):
     query = select(model).where(model.id == identifier)
-    item = db.scalar(query.with_for_update() if lock else query)
+    item = db.scalar(
+        query.with_for_update().execution_options(populate_existing=True) if lock else query
+    )
     if item is None:
         raise DomainError("Запись не найдена.", 404)
     return item
@@ -161,16 +163,10 @@ def seed_categories(db: Session, owner: int):
 def categories(db: Session, owner: int) -> list[dict]:
     items = list(db.scalars(select(Category).order_by(Category.name)))
     expense_counts = dict(
-        db.execute(
-            select(Expense.category_id, func.count())
-            .group_by(Expense.category_id)
-        ).all()
+        db.execute(select(Expense.category_id, func.count()).group_by(Expense.category_id)).all()
     )
     plan_counts = dict(
-        db.execute(
-            select(Plan.category_id, func.count())
-            .group_by(Plan.category_id)
-        ).all()
+        db.execute(select(Plan.category_id, func.count()).group_by(Plan.category_id)).all()
     )
     child_counts = dict(
         db.execute(
@@ -221,15 +217,9 @@ def delete_category(db: Session, owner: int, identifier: str) -> dict:
         select(func.count()).select_from(Category).where(Category.parent_id == item.id)
     )
     expenses = db.scalar(
-        select(func.count())
-        .select_from(Expense)
-        .where(Expense.category_id == item.id)
+        select(func.count()).select_from(Expense).where(Expense.category_id == item.id)
     )
-    plans = db.scalar(
-        select(func.count())
-        .select_from(Plan)
-        .where(Plan.category_id == item.id)
-    )
+    plans = db.scalar(select(func.count()).select_from(Plan).where(Plan.category_id == item.id))
     if children:
         raise DomainError("Сначала удалите или объедините подкатегории этой группы.", 409)
     if expenses or plans:
@@ -295,7 +285,8 @@ def expense_view(db: Session, item: Expense, document_count: int | None = None) 
         "category": category_view(db, category)["path"],
         "description": item.description,
         "note": item.note,
-        "needs_review": item.needs_review,
+        "plan_id": item.plan_id,
+        "needs_review": not item.deleted and item.plan_id is None,
         "deleted": item.deleted,
         "document_count": (
             document_count
@@ -318,7 +309,8 @@ def document_view(item: Document) -> dict:
         "expense_id": item.expense_id,
         "plan_id": item.plan_id,
         "created_at": item.created_at.isoformat(),
-        "previewable": item.content_type in {"application/pdf", "image/jpeg", "image/png", "image/webp"},
+        "previewable": item.content_type
+        in {"application/pdf", "image/jpeg", "image/png", "image/webp"},
     }
 
 
@@ -347,7 +339,9 @@ def add_document(
     if any(ord(char) < 32 for char in filename):
         raise DomainError("Имя файла содержит недопустимые символы.")
     if content_type not in ALLOWED_DOCUMENT_TYPES:
-        raise DomainError("Поддерживаются PDF, изображения JPG/PNG/WebP/HEIC и файлы DOCX/XLSX.", 415)
+        raise DomainError(
+            "Поддерживаются PDF, изображения JPG/PNG/WebP/HEIC и файлы DOCX/XLSX.", 415
+        )
     if not content:
         raise DomainError("Пустой файл нельзя прикрепить.")
     if len(content) > MAX_DOCUMENT_BYTES:
@@ -379,14 +373,19 @@ def add_document(
     return result
 
 
-def list_documents(db: Session, owner: int, target_type: str | None = None, target_id: str | None = None):
+def list_documents(
+    db: Session, owner: int, target_type: str | None = None, target_id: str | None = None
+):
     query = select(Document).options(defer(Document.content))
     if target_type is not None:
         document_target(db, owner, target_type, target_id)
         query = query.where(getattr(Document, target_type + "_id") == target_id)
     else:
         query = query.where(Document.expense_id.is_(None), Document.plan_id.is_(None))
-    return [document_view(item) for item in db.scalars(query.order_by(Document.created_at.desc(), Document.id))]
+    return [
+        document_view(item)
+        for item in db.scalars(query.order_by(Document.created_at.desc(), Document.id))
+    ]
 
 
 def list_attached_documents(db: Session, owner: int, limit: int = 100, offset: int = 0):
@@ -401,7 +400,9 @@ def list_attached_documents(db: Session, owner: int, limit: int = 100, offset: i
     return [document_view(item) for item in db.scalars(query)]
 
 
-def attach_document(db: Session, owner: int, identifier: str, target_type: str, target_id: str) -> dict:
+def attach_document(
+    db: Session, owner: int, identifier: str, target_type: str, target_id: str
+) -> dict:
     item = owned(db, Document, owner, identifier, lock=True)
     if item.expense_id or item.plan_id:
         raise DomainError("Документ уже привязан к записи.", 409)
@@ -414,7 +415,9 @@ def attach_document(db: Session, owner: int, identifier: str, target_type: str, 
     return result
 
 
-def move_document(db: Session, owner: int, identifier: str, target_type: str, target_id: str) -> dict:
+def move_document(
+    db: Session, owner: int, identifier: str, target_type: str, target_id: str
+) -> dict:
     item = owned(db, Document, owner, identifier, lock=True)
     if not (item.expense_id or item.plan_id):
         raise DomainError("Документ ещё не прикреплён.", 409)
@@ -449,7 +452,34 @@ def audit(db: Session, owner: int, entity: str, identifier: str, action: str, be
     )
 
 
-def plan_view(db: Session, item: Plan, document_count: int | None = None) -> dict:
+def payment_totals(db, identifiers):
+    if not identifiers:
+        return {}
+    rows = db.execute(
+        select(
+            Expense.plan_id, func.sum(Expense.amount_minor), func.max(Expense.paid_on), func.count()
+        )
+        .where(Expense.plan_id.in_(identifiers), Expense.deleted.is_(False))
+        .group_by(Expense.plan_id)
+    )
+    return {key: (int(total), last, count) for key, total, last, count in rows}
+
+
+def payment_status(item, paid):
+    if item.finalized:
+        return "finalized"
+    if not paid:
+        return "planned"
+    budget = plan_amount_minor(item)
+    if budget is None or paid < budget:
+        return "partial"
+    return "paid" if paid == budget else "overpaid"
+
+
+def plan_view(db: Session, item: Plan, document_count: int | None = None, totals=None) -> dict:
+    if totals is None:
+        totals = payment_totals(db, [item.id])
+    paid, last, count = totals.get(item.id, (0, None, 0))
     category = owned(db, Category, 0, item.category_id)
     planned_minor = plan_amount_minor(item)
     return {
@@ -461,10 +491,11 @@ def plan_view(db: Session, item: Plan, document_count: int | None = None) -> dic
         "agreed": money(item.agreed_minor),
         "due_month": item.due_month.isoformat() if item.due_month else None,
         "planned_amount": money(planned_minor),
-        "paid_amount": money(item.paid_amount_minor),
-        "paid_on": item.paid_on.isoformat() if item.paid_on else None,
-        "remaining_amount": money(plan_remaining_minor(item)),
-        "payment_status": item.payment_status,
+        "paid_amount": money(paid),
+        "paid_on": last.isoformat() if last else None,
+        "payment_count": count,
+        "remaining_amount": money(plan_remaining_minor(item, paid)),
+        "payment_status": payment_status(item, paid),
         "note": item.note,
         "archived": item.archived,
         "document_count": (
@@ -480,18 +511,18 @@ def plan_amount_minor(item: Plan) -> int | None:
     return item.agreed_minor if item.agreed_minor is not None else item.expected_minor
 
 
-def plan_remaining_minor(item: Plan) -> int | None:
-    if item.payment_status in ("paid", "finalized"):
+def plan_remaining_minor(item: Plan, paid: int) -> int | None:
+    if item.finalized:
         return 0
     planned = plan_amount_minor(item)
-    return max(0, planned - item.paid_amount_minor) if planned is not None else None
+    return max(0, planned - paid) if planned is not None else None
 
 
 def validate_expense(db: Session, owner: int, data: ExpenseIn):
     owned(db, Category, owner, data.category_id)
 
 
-def add_expense(db: Session, owner: int, data: ExpenseIn, needs_review: bool = False) -> dict:
+def add_expense(db: Session, owner: int, data: ExpenseIn, *, plan: Plan | None = None) -> dict:
     validate_expense(db, owner, data)
     item = Expense(
         paid_on=data.paid_on,
@@ -500,7 +531,7 @@ def add_expense(db: Session, owner: int, data: ExpenseIn, needs_review: bool = F
         category_id=data.category_id,
         description=data.description,
         note=data.note,
-        needs_review=needs_review,
+        plan_id=plan.id if plan else None,
     )
     db.add(item)
     db.flush()
@@ -516,6 +547,11 @@ def update_expense(db: Session, owner: int, identifier: str, data: ExpenseIn, ve
     if item.deleted:
         raise DomainError("Сначала восстановите удалённую запись.", 409)
     validate_expense(db, owner, data)
+    if item.plan_id:
+        plan = locked_plan(db, owner, item.plan_id)
+        if data.category_id != plan.category_id:
+            raise DomainError("Категория оплаты определяется планом.", 409)
+        plan.version += 1
     before = expense_view(db, item)
     for name in ("paid_on", "category_id", "description", "note"):
         setattr(item, name, getattr(data, name))
@@ -534,26 +570,13 @@ def toggle_expense(db: Session, owner: int, identifier: str, version: int, delet
     if item.version != version:
         raise DomainError("Запись уже изменена. Откройте её заново.", 409)
     before = expense_view(db, item)
+    if item.plan_id:
+        locked_plan(db, owner, item.plan_id).version += 1
     item.deleted = deleted
     item.version += 1
     db.flush()
     result = expense_view(db, item)
     audit(db, owner, "expense", item.id, "delete" if deleted else "restore", before, result)
-    return result
-
-
-def resolve_expense_review(db: Session, owner: int, identifier: str, version: int):
-    item = owned(db, Expense, owner, identifier, lock=True)
-    if item.version != version:
-        raise DomainError("Запись уже изменена. Откройте её заново.", 409)
-    if item.deleted:
-        raise DomainError("Сначала восстановите удалённую запись.", 409)
-    before = expense_view(db, item)
-    item.needs_review = False
-    item.version += 1
-    db.flush()
-    result = expense_view(db, item)
-    audit(db, owner, "expense", item.id, "resolve_review", before, result)
     return result
 
 
@@ -580,6 +603,12 @@ def update_plan(db: Session, owner: int, identifier: str, data: PlanIn, version:
         raise DomainError("План уже изменён. Откройте его заново.", 409)
     owned(db, Category, owner, data.category_id)
     before = plan_view(db, item)
+    if item.category_id != data.category_id:
+        db.execute(
+            update(Expense)
+            .where(Expense.plan_id == item.id)
+            .values(category_id=data.category_id, version=Expense.version + 1)
+        )
     item.title, item.category_id, item.note = data.title, data.category_id, data.note
     item.expected_minor, item.agreed_minor = minor(data.expected), minor(data.agreed)
     item.due_month = data.due_month
@@ -590,6 +619,17 @@ def update_plan(db: Session, owner: int, identifier: str, data: PlanIn, version:
     return result
 
 
+def locked_plan(db, owner, identifier, version=None, *, allow_finalized=False):
+    item = owned(db, Plan, owner, identifier, lock=True)
+    if version is not None and item.version != version:
+        raise DomainError("План уже изменён. Обновите список.", 409)
+    if item.archived:
+        raise DomainError("Сначала восстановите план из архива.", 409)
+    if item.finalized and not allow_finalized:
+        raise DomainError("Сначала откройте финализированный план.", 409)
+    return item
+
+
 def record_plan_payment(
     db: Session,
     owner: int,
@@ -598,77 +638,38 @@ def record_plan_payment(
     paid_on: date,
     version: int,
     finalize: bool = False,
+    description=None,
+    note="",
 ):
-    item = owned(db, Plan, owner, identifier, lock=True)
-    if item.version != version:
-        raise DomainError("План уже изменён. Откройте его заново.", 409)
-    if item.archived:
-        raise DomainError("Сначала восстановите план из архива.", 409)
-    if item.payment_status in ("paid", "finalized"):
-        raise DomainError("Этот план уже закрыт.", 409)
+    item = locked_plan(db, owner, identifier, version)
     if amount_minor <= 0:
         raise DomainError("Сумма оплаты должна быть больше нуля.")
     before = plan_view(db, item)
-    item.paid_amount_minor += amount_minor
-    item.paid_on = paid_on
-    planned = plan_amount_minor(item)
-    if finalize:
-        item.payment_status = "finalized"
-    elif planned is not None and item.paid_amount_minor >= planned:
-        item.payment_status = "paid"
-    else:
-        item.payment_status = "partial"
+    expense = add_expense(
+        db,
+        owner,
+        ExpenseIn(
+            description=description or item.title,
+            note=note,
+            amount=money(amount_minor),
+            paid_on=paid_on,
+            category_id=item.category_id,
+        ),
+        plan=item,
+    )
+    item.finalized = finalize
     item.version += 1
     db.flush()
     result = plan_view(db, item)
+    result["expense_id"] = expense["id"]
     audit(db, owner, "plan", item.id, "record_payment", before, result)
     return result
 
 
-def set_plan_paid_amount(
-    db: Session,
-    owner: int,
-    identifier: str,
-    paid_amount_minor: int,
-    paid_on: date | None,
-    version: int,
-):
-    item = owned(db, Plan, owner, identifier, lock=True)
-    if item.version != version:
-        raise DomainError("План уже изменён. Откройте его заново.", 409)
-    if item.archived:
-        raise DomainError("Сначала восстановите план из архива.", 409)
-    if paid_amount_minor < 0:
-        raise DomainError("Сумма оплаты не может быть отрицательной.")
-    if paid_amount_minor and paid_on is None:
-        raise DomainError("Укажите дату последней оплаты.")
+def finalize_plan(db, owner, identifier, version):
+    item = locked_plan(db, owner, identifier, version)
     before = plan_view(db, item)
-    item.paid_amount_minor = paid_amount_minor
-    item.paid_on = paid_on if paid_amount_minor else None
-    planned = plan_amount_minor(item)
-    if not paid_amount_minor:
-        item.payment_status = "planned"
-    elif planned is not None and paid_amount_minor >= planned:
-        item.payment_status = "paid"
-    else:
-        item.payment_status = "partial"
-    item.version += 1
-    db.flush()
-    result = plan_view(db, item)
-    audit(db, owner, "plan", item.id, "set_paid_amount", before, result)
-    return result
-
-
-def finalize_plan(db: Session, owner: int, identifier: str, version: int):
-    item = owned(db, Plan, owner, identifier, lock=True)
-    if item.version != version:
-        raise DomainError("План уже изменён. Откройте его заново.", 409)
-    if item.archived:
-        raise DomainError("Сначала восстановите план из архива.", 409)
-    if item.payment_status in ("paid", "finalized"):
-        raise DomainError("Этот план уже закрыт.", 409)
-    before = plan_view(db, item)
-    item.payment_status = "finalized"
+    item.finalized = True
     item.version += 1
     db.flush()
     result = plan_view(db, item)
@@ -676,16 +677,12 @@ def finalize_plan(db: Session, owner: int, identifier: str, version: int):
     return result
 
 
-def reopen_plan(db: Session, owner: int, identifier: str, version: int):
-    item = owned(db, Plan, owner, identifier, lock=True)
-    if item.version != version:
-        raise DomainError("План уже изменён. Откройте его заново.", 409)
-    if item.archived:
-        raise DomainError("Сначала восстановите план из архива.", 409)
-    if item.payment_status != "finalized":
+def reopen_plan(db, owner, identifier, version):
+    item = locked_plan(db, owner, identifier, version, allow_finalized=True)
+    if not item.finalized:
         raise DomainError("Повторно открыть можно только финализированный план.", 409)
     before = plan_view(db, item)
-    item.payment_status = "partial" if item.paid_amount_minor else "planned"
+    item.finalized = False
     item.version += 1
     db.flush()
     result = plan_view(db, item)
@@ -693,62 +690,50 @@ def reopen_plan(db: Session, owner: int, identifier: str, version: int):
     return result
 
 
-def apply_expense_to_plan(
-    db: Session,
-    owner: int,
-    expense_id: str,
-    plan_id: str,
-    expense_version: int,
-    plan_version: int,
-):
-    """Consume a reviewed Telegram expense into one plan without retaining a link."""
-    expense = owned(db, Expense, owner, expense_id, lock=True)
-    plan = owned(db, Plan, owner, plan_id, lock=True)
-    if expense.version != expense_version or plan.version != plan_version:
-        raise DomainError("Запись уже изменена. Обновите список и повторите действие.", 409)
-    if expense.deleted:
-        raise DomainError("Эта оплата уже удалена.", 409)
-    if not expense.needs_review:
-        raise DomainError("Эта оплата уже разобрана.", 409)
-    if plan.archived:
-        raise DomainError("Сначала восстановите план из архива.", 409)
-    if plan.payment_status in ("paid", "finalized"):
-        raise DomainError("Этот план уже закрыт.", 409)
+def locked_expense(db, owner, identifier, version):
+    expense = owned(db, Expense, owner, identifier, lock=True)
+    if expense.deleted or expense.version != version:
+        raise DomainError("Оплата удалена или уже изменена. Обновите список.", 409)
+    return expense
 
-    included_amount = money(expense.amount_minor).removesuffix(".00")
-    merged_title = f"{plan.title} · включает {included_amount} {expense.description}"
-    if len(merged_title) > 500:
-        raise DomainError("После объединения описание плана будет длиннее 500 символов.")
-    merged_note = plan.note
-    if expense.note:
-        merged_note = f"{plan.note}\n\n{expense.note}" if plan.note else expense.note
-    if len(merged_note) > 4000:
-        raise DomainError("После объединения примечание плана будет длиннее 4000 символов.")
 
-    plan_before = plan_view(db, plan)
-    expense_before = expense_view(db, expense)
-    plan.title = merged_title
-    plan.paid_amount_minor += expense.amount_minor
-    plan.paid_on = max((value for value in (plan.paid_on, expense.paid_on) if value), default=None)
-    plan.note = merged_note
-    planned = plan_amount_minor(plan)
-    plan.payment_status = (
-        "paid" if planned is not None and plan.paid_amount_minor >= planned else "partial"
-    )
-    plan.version += 1
-    documents = list(
-        db.scalars(select(Document).where(Document.expense_id == expense.id))
-    )
-    for document in documents:
-        document.expense_id = None
-        document.plan_id = plan.id
+def apply_expense_to_plan(db, owner, expense_id, plan_id, expense_version, plan_version):
+    expense = locked_expense(db, owner, expense_id, expense_version)
+    if expense.plan_id == plan_id:
+        raise DomainError("Оплата уже в этом плане.", 409)
+    # Opposite transfers must acquire both plan locks in the same order.
+    plans = {
+        key: locked_plan(db, owner, key, plan_version if key == plan_id else None)
+        for key in sorted(filter(None, (expense.plan_id, plan_id)))
+    }
+    before = expense_view(db, expense)
+    plan = plans[plan_id]
+    expense.plan_id = plan.id
+    expense.category_id = plan.category_id
+    expense.version += 1
+    for target in plans.values():
+        target.version += 1
     db.flush()
-    result = plan_view(db, plan)
-    audit(db, owner, "plan", plan.id, "apply_expense", plan_before, result)
-    audit(db, owner, "expense", expense.id, "consume", expense_before, {"deleted": True})
-    db.delete(expense)
-    db.flush()
-    return result
+    audit(db, owner, "expense", expense.id, "assign", before, expense_view(db, expense))
+    return plan_view(db, plan)
+
+
+def plan_from_expense(db, owner, identifier, version, data=None):
+    expense = locked_expense(db, owner, identifier, version)
+    if expense.plan_id:
+        locked_plan(db, owner, expense.plan_id)
+    plan = add_plan(
+        db,
+        owner,
+        data
+        or PlanIn(
+            title=expense.description,
+            expected=money(expense.planned_amount_minor),
+            category_id=expense.category_id,
+            due_month=expense.paid_on,
+        ),
+    )
+    return apply_expense_to_plan(db, owner, identifier, plan["id"], version, plan["version"])
 
 
 def bulk_move_plan_due_month(db: Session, owner: int, identifiers: list[str], due_month: date):
@@ -782,10 +767,10 @@ def delete_plan(db: Session, owner: int, identifier: str, version: int) -> dict:
     item = owned(db, Plan, owner, identifier, lock=True)
     if item.version != version:
         raise DomainError("План уже изменён. Откройте его заново.", 409)
-    if db.scalar(
-        select(func.count()).select_from(Document).where(Document.plan_id == item.id)
-    ):
+    if db.scalar(select(func.count()).select_from(Document).where(Document.plan_id == item.id)):
         raise DomainError("Сначала удалите прикреплённые документы.", 409)
+    if db.scalar(select(Expense.id).where(Expense.plan_id == item.id).limit(1)):
+        raise DomainError("В плане есть платежи. Перенесите их или отправьте план в архив.", 409)
     before = plan_view(db, item)
     result = {"id": item.id, "deleted": True}
     db.delete(item)
@@ -794,10 +779,10 @@ def delete_plan(db: Session, owner: int, identifier: str, version: int) -> dict:
     return result
 
 
-def list_expenses(db: Session, owner: int, offset=0, limit=10, deleted=False):
+def list_expenses(db: Session, owner: int, offset=0, limit=10, deleted=False, plan_id=None):
     query = (
         select(Expense)
-        .where(Expense.deleted == deleted)
+        .where(Expense.deleted == deleted, Expense.plan_id == plan_id if plan_id else True)
         .order_by(Expense.paid_on.desc(), Expense.created_at.desc(), Expense.id)
         .offset(offset)
         .limit(limit)
@@ -817,7 +802,55 @@ def list_plans(db: Session, owner: int, offset=0, limit=10, archived=False):
     )
     items = list(db.scalars(query))
     counts = document_counts(db, "plan_id", [item.id for item in items])
-    return [plan_view(db, item, counts.get(item.id, 0)) for item in items]
+    totals = payment_totals(db, [item.id for item in items])
+    return [plan_view(db, item, counts.get(item.id, 0), totals) for item in items]
+
+
+def _terms(text):
+    words = re.findall(r"[а-яa-z0-9]+", text.lower().replace("ё", "е"))
+    return {
+        word[:5]
+        for word in words
+        if (len(word) >= 4 or word.isdecimal())
+        and word[:5] not in {"оплат", "покуп", "расхо", "аванс", "товар", "плате"}
+    }
+
+
+def suggest_plans(db, owner, description, amount, paid_on, category_id=None, exclude=None):
+    """Rank the same candidates for the web inbox and Telegram without a network call."""
+    from flat_expense.category_hints import CATEGORY_HINTS
+
+    terms = _terms(description)
+    previous = {}
+    for key, text in db.execute(
+        select(Expense.plan_id, Expense.description).where(
+            Expense.deleted.is_(False), Expense.plan_id.is_not(None)
+        )
+    ):
+        previous.setdefault(key, set()).update(_terms(text))
+    ranked = []
+    for plan in list_plans(db, owner, limit=None):
+        if plan["id"] == exclude or plan["payment_status"] in ("finalized", "paid", "overpaid"):
+            continue
+        category = plan["category"]
+        subject = _terms(plan["title"] + " " + plan["note"])
+        score = 8 * len(subject & terms)
+        score += 4 * len(previous.get(plan["id"], set()) & terms)
+        score += 2 * len(_terms(category + " " + CATEGORY_HINTS.get(category, "")) & terms)
+        if category_id == plan["category_id"]:
+            score += 4
+        if not score:
+            continue
+        if plan["due_month"]:
+            due = date.fromisoformat(plan["due_month"])
+            distance = abs((due.year - paid_on.year) * 12 + due.month - paid_on.month)
+            score += max(0, 3 - distance)
+        remaining = minor(plan["remaining_amount"])
+        if remaining:
+            score += 3 if remaining == amount else (1 if amount < remaining else -1)
+        ranked.append((score, plan))
+    ranked.sort(key=lambda pair: -pair[0])
+    return [plan for _, plan in ranked[:3]]
 
 
 def summary(db: Session, owner: int, start: date, end: date):
@@ -834,12 +867,12 @@ def summary(db: Session, owner: int, start: date, end: date):
         if m in actual_without_loan:
             actual_without_loan[m] += e.amount_minor
     undated, unknown_undated, undated_count = 0, 0, 0
-    for p in db.scalars(select(Plan).where(Plan.archived.is_(False))):
-        if p.paid_on and p.paid_on >= months[0]:
-            payment_month = p.paid_on.replace(day=1)
-            if payment_month in actual_without_loan:
-                actual_without_loan[payment_month] += p.paid_amount_minor
-        rest = plan_remaining_minor(p)
+    plans = list(
+        db.scalars(select(Plan).where(Plan.archived.is_(False), Plan.finalized.is_(False)))
+    )
+    totals = payment_totals(db, [p.id for p in plans])
+    for p in plans:
+        rest = plan_remaining_minor(p, totals.get(p.id, (0,))[0])
         if p.due_month is None:
             if rest is None:
                 unknown_undated += 1
@@ -968,11 +1001,7 @@ def set_loan_rate(
 
 def refresh_loan_rates(db: Session, owner: int, fetcher=None) -> dict:
     periods = list(
-        db.scalars(
-            select(LoanPeriod)
-            .order_by(LoanPeriod.period_index)
-            .with_for_update()
-        )
+        db.scalars(select(LoanPeriod).order_by(LoanPeriod.period_index).with_for_update())
     )
     if not periods:
         raise DomainError("Сначала импортируйте график займа.", 409)

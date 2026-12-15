@@ -55,7 +55,7 @@ def test_full_expense_wizard_restarts_and_replay(client, headers, sessions, conf
     with TestClient(create_app(config, sessions)) as restarted:
         chat.client = restarted
         confirm = chat.last["messages"][0]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
-        saved = chat.click("Подтвердить")
+        saved = chat.click("Распределить позже")
         duplicate = restarted.post(
             "/internal/telegram/update", headers=headers, json=chat.last_update
         )
@@ -86,7 +86,7 @@ def test_plan_and_expense_creation_are_independent(client, headers, category):
     chat.click("Пропустить")
     chat.click("Ремонт")
     chat.click("Работы")
-    chat.click("Подтвердить")
+    chat.click("Распределить позже")
     plans = client.get("/v1/plans", headers=headers).json()
     expenses = client.get("/v1/expenses", headers=headers).json()
     assert plans[0]["expected"] == "280000.00"
@@ -108,10 +108,10 @@ def test_expense_can_find_plan_by_word_and_record_payment(client, headers, categ
     chat.send("двери")
     chat.click("Двери · 2027-06 · Ремонт → Работы · 2 500,00 ₽")
     assert "Записать оплату в план?" in chat.last["messages"][0]["text"]
-    chat.click("Внести ещё сумму")
+    chat.click("Сохранить оплату")
     saved = client.get("/v1/plans/" + plan["id"], headers=headers).json()
     assert saved["paid_amount"] == "1000.00"
-    assert client.get("/v1/expenses", headers=headers).json() == []
+    assert client.get("/v1/expenses", headers=headers).json()[0]["plan_id"] == plan["id"]
 
 
 def test_expense_can_find_plan_by_category(client, headers, category):
@@ -128,7 +128,7 @@ def test_expense_can_find_plan_by_category(client, headers, category):
     chat.click("Ремонт")
     chat.click("Вся категория: Ремонт")
     chat.click("Малярные работы · 2027-06 · Ремонт → Работы · 5 000,00 ₽")
-    chat.click("Внести ещё сумму")
+    chat.click("Сохранить оплату")
     saved = client.get("/v1/plans/" + plan["id"], headers=headers).json()
     assert saved["paid_amount"] == "800.00"
 
@@ -197,3 +197,51 @@ def test_telegram_relay_uses_https_for_methods_and_files():
     ):
         with pytest.raises(ValidationError):
             Settings(**fields, telegram_api_root=value)
+
+
+def test_receipt_plan_suggestion_and_replay_stay_in_same_chat(client, headers, category):
+    plan = make_plan(client, headers, category, expected="3000")
+    doc = client.post(
+        "/internal/telegram/documents",
+        params={"filename": "receipt.pdf"},
+        headers={**headers, "Content-Type": "application/pdf", "Idempotency-Key": "receipt"},
+        content=b"%PDF-1.4 receipt",
+    ).json()
+    chat = Chat(client, headers)
+    update = {
+        "update_id": 999,
+        "message": {
+            "from": {"id": 111},
+            "chat": {"id": 111, "type": "private"},
+            "document": {"file_id": "receipt"},
+            "stored_document_id": doc["id"],
+            "caption": "1000 Аванс за двери",
+        },
+    }
+    first = client.post("/internal/telegram/update", headers=headers, json=update).json()
+    assert "Чек прикрепится" in first["messages"][0]["text"]
+    assert client.post("/internal/telegram/update", headers=headers, json=update).json() == first
+    chat.send("500 плитка", actor=222)
+    chat.send("/start")
+    chat.click("Двери · 2027-06 · Ремонт → Работы · 3 000,00 ₽")
+    saved = chat.click("Сохранить оплату")
+    assert (
+        client.post("/internal/telegram/update", headers=headers, json=chat.last_update).json()
+        == saved
+    )
+    payments = client.get("/v1/plans/" + plan["id"] + "/expenses", headers=headers).json()
+    assert len(payments) == 1 and payments[0]["description"] == "Аванс за двери"
+    assert payments[0]["amount"] == "1000.00" and payments[0]["document_count"] == 1
+    assert client.get("/v1/documents/inbox", headers=headers).json() == []
+
+
+def test_new_plan_from_bot_is_linked_and_paid(client, headers, category):
+    chat = Chat(client, headers)
+    chat.send("1500 вывоз мусора")
+    chat.click("Ремонт")
+    chat.click("Работы")
+    chat.click("Создать новый план")
+    (plan,) = client.get("/v1/plans", headers=headers).json()
+    (payment,) = client.get("/v1/expenses", headers=headers).json()
+    assert payment["plan_id"] == plan["id"]
+    assert plan["payment_status"] == "paid" and plan["paid_amount"] == "1500.00"

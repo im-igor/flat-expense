@@ -52,7 +52,7 @@ def test_plan_payment_keeps_one_plan_row_and_counts_only_remaining(client, heade
     assert saved["paid_amount"] == "100000.00"
     assert saved["remaining_amount"] == "150000.00"
     assert saved["payment_status"] == "partial"
-    assert client.get("/v1/expenses", headers=headers).json() == []
+    assert client.get("/v1/expenses", headers=headers).json()[0]["plan_id"] == plan["id"]
     may, june = report(client, headers)["months"]
     assert (may["actual"], may["planned_remaining"]) == ("100000.00", "0.00")
     assert (june["actual"], june["planned_remaining"]) == ("0.00", "150000.00")
@@ -71,36 +71,43 @@ def test_plan_payment_keeps_one_plan_row_and_counts_only_remaining(client, heade
     assert closed.json()["remaining_amount"] == "0.00"
 
 
-def test_plan_paid_amount_can_be_corrected_or_cleared(client, headers, category):
-    plan = make_plan(client, headers, category, expected="250000", due_month="2027-06-01")
-    recorded = post(
-        client,
-        headers,
-        f"/v1/plans/{plan['id']}/payment",
-        "record-partial",
-        {"amount": "100000", "paid_on": "2027-05-15", "version": plan["version"]},
+def test_edit_and_void_individual_payment_preserves_other_month(client, headers, category):
+    plan = make_plan(client, headers, category, expected="3000")
+    path = "/v1/plans/" + plan["id"]
+    for index, month in enumerate(["05", "06"]):
+        plan = post(
+            client,
+            headers,
+            path + "/payment",
+            month,
+            {
+                "amount": "2000",
+                "version": plan["version"],
+                "paid_on": f"2027-{month}-04",
+            },
+        ).json()
+    assert plan["payment_status"] == "overpaid"
+    assert [m["actual"] for m in report(client, headers)["months"]] == ["2000.00", "2000.00"]
+    payments = client.get(path + "/expenses", headers=headers).json()
+    assert len(payments) == 2
+    june = payments[0]
+    entry = "/v1/expenses/" + june["id"]
+    edited = client.put(
+        entry,
+        headers={**headers, "Idempotency-Key": "correct"},
+        json={
+            "description": "Доплата",
+            "amount": "1000",
+            "paid_on": "2027-06-02",
+            "version": june["version"],
+            "category_id": category["id"],
+        },
     ).json()
-    corrected = post(
-        client,
-        headers,
-        f"/v1/plans/{plan['id']}/paid-amount",
-        "correct-partial",
-        {"paid_amount": "75000", "paid_on": "2027-05-12", "version": recorded["version"]},
-    )
-    assert corrected.status_code == 200, corrected.text
-    assert corrected.json()["paid_amount"] == "75000.00"
-    assert corrected.json()["paid_on"] == "2027-05-12"
-    cleared = post(
-        client,
-        headers,
-        f"/v1/plans/{plan['id']}/paid-amount",
-        "clear-partial",
-        {"paid_amount": "0", "paid_on": None, "version": corrected.json()["version"]},
-    )
-    assert cleared.status_code == 200, cleared.text
-    assert cleared.json()["paid_amount"] == "0.00"
-    assert cleared.json()["paid_on"] is None
-    assert cleared.json()["payment_status"] == "planned"
+    assert client.get(path, headers=headers).json()["payment_status"] == "paid"
+    post(client, headers, entry + "/delete", "void", {"version": edited["version"]})
+    saved = client.get(path, headers=headers).json()
+    assert saved["payment_status"] == "partial" and saved["paid_on"] == "2027-05-04"
+    assert [m["actual"] for m in report(client, headers)["months"]] == ["2000.00", "0.00"]
 
 
 def test_plan_can_be_finalized_without_another_payment(client, headers, category):
@@ -122,62 +129,123 @@ def test_plan_can_be_finalized_without_another_payment(client, headers, category
 def test_reopen_finalized_plan_restores_payment_and_forecast(client, headers, category, amount):
     plan = make_plan(client, headers, category)
     if amount != "0":
-        plan = post(client, headers, f"/v1/plans/{plan['id']}/payment", "initial-payment", {
-            "amount": amount, "paid_on": "2027-05-15", "version": plan["version"],
-            "finalize": True,
-        }).json()
+        plan = post(
+            client,
+            headers,
+            f"/v1/plans/{plan['id']}/payment",
+            "initial-payment",
+            {
+                "amount": amount,
+                "paid_on": "2027-05-15",
+                "version": plan["version"],
+                "finalize": True,
+            },
+        ).json()
     else:
-        plan = post(client, headers, f"/v1/plans/{plan['id']}/finalize", "close", {
-            "version": plan["version"],
-        }).json()
-    stale = post(client, headers, f"/v1/plans/{plan['id']}/reopen", "stale", {
-        "version": plan["version"] - 1,
-    })
+        plan = post(
+            client,
+            headers,
+            f"/v1/plans/{plan['id']}/finalize",
+            "close",
+            {
+                "version": plan["version"],
+            },
+        ).json()
+    stale = post(
+        client,
+        headers,
+        f"/v1/plans/{plan['id']}/reopen",
+        "stale",
+        {
+            "version": plan["version"] - 1,
+        },
+    )
     assert stale.status_code == 409
-    reopened = post(client, headers, f"/v1/plans/{plan['id']}/reopen", "reopen", {
-        "version": plan["version"],
-    })
+    reopened = post(
+        client,
+        headers,
+        f"/v1/plans/{plan['id']}/reopen",
+        "reopen",
+        {
+            "version": plan["version"],
+        },
+    )
     assert reopened.status_code == 200, reopened.text
     reopened = reopened.json()
-    assert reopened["payment_status"] == ("planned" if amount == "0" else "partial")
+    assert (
+        reopened["payment_status"]
+        == {"0": "planned", "100000": "partial", "250000": "paid"}[amount]
+    )
     assert reopened["paid_amount"] == f"{int(amount):.2f}"
     assert reopened["paid_on"] == plan["paid_on"]
     assert reopened["remaining_amount"] == f"{250000 - int(amount):.2f}"
     assert report(client, headers)["months"][1]["planned_remaining"] == reopened["remaining_amount"]
-    payment = post(client, headers, f"/v1/plans/{plan['id']}/payment", "extra-payment", {
-        "amount": "1000", "paid_on": "2027-06-01", "version": reopened["version"],
-    })
+    payment = post(
+        client,
+        headers,
+        f"/v1/plans/{plan['id']}/payment",
+        "extra-payment",
+        {
+            "amount": "1000",
+            "paid_on": "2027-06-01",
+            "version": reopened["version"],
+        },
+    )
     assert payment.status_code == 200, payment.text
     assert payment.json()["paid_amount"] == f"{int(amount) + 1000:.2f}"
 
 
 def test_reopened_plan_accepts_reviewed_expense_with_document(client, headers, category, sessions):
     plan = make_plan(client, headers, category)
-    closed = post(client, headers, f"/v1/plans/{plan['id']}/finalize", "close", {
-        "version": plan["version"],
-    }).json()
-    reopened = post(client, headers, f"/v1/plans/{plan['id']}/reopen", "reopen", {
-        "version": closed["version"],
-    }).json()
-    data = ExpenseIn(description="Оплата", category_id=category["id"], amount="1000", paid_on="2027-05-15")
+    closed = post(
+        client,
+        headers,
+        f"/v1/plans/{plan['id']}/finalize",
+        "close",
+        {
+            "version": plan["version"],
+        },
+    ).json()
+    reopened = post(
+        client,
+        headers,
+        f"/v1/plans/{plan['id']}/reopen",
+        "reopen",
+        {
+            "version": closed["version"],
+        },
+    ).json()
+    data = ExpenseIn(
+        description="Оплата", category_id=category["id"], amount="1000", paid_on="2027-05-15"
+    )
     with sessions() as db, db.begin():
-        expense = s.add_expense(db, 111, data, needs_review=True)
+        expense = s.add_expense(db, 111, data)
     document = client.post(
-        f"/v1/expenses/{expense['id']}/documents", params={"filename": "receipt.pdf"},
-        content=b"%PDF-1.4\nreceipt", headers={**headers, "Idempotency-Key": "doc", "Content-Type": "application/pdf"},
+        f"/v1/expenses/{expense['id']}/documents",
+        params={"filename": "receipt.pdf"},
+        content=b"%PDF-1.4\nreceipt",
+        headers={**headers, "Idempotency-Key": "doc", "Content-Type": "application/pdf"},
     )
     assert document.status_code == 200, document.text
-    result = post(client, headers, f"/v1/expenses/{expense['id']}/apply-to-plan", "apply", {
-        "plan_id": plan["id"], "expense_version": expense["version"], "plan_version": reopened["version"],
-    })
+    result = post(
+        client,
+        headers,
+        f"/v1/expenses/{expense['id']}/apply-to-plan",
+        "apply",
+        {
+            "plan_id": plan["id"],
+            "expense_version": expense["version"],
+            "plan_version": reopened["version"],
+        },
+    )
     assert result.status_code == 200, result.text
     assert result.json()["paid_amount"] == "1000.00"
-    assert result.json()["title"] == "Двери · включает 1000 Оплата"
-    documents = client.get(f"/v1/plans/{plan['id']}/documents", headers=headers).json()
+    assert result.json()["title"] == "Двери"
+    documents = client.get(f"/v1/expenses/{expense['id']}/documents", headers=headers).json()
     assert [item["id"] for item in documents] == [document.json()["id"]]
 
 
-def test_reviewed_bot_expense_can_be_consumed_into_plan(client, headers, category, sessions):
+def test_reviewed_bot_expense_can_be_assigned_to_plan(client, headers, category, sessions):
     plan = make_plan(client, headers, category, expected="250000", note="Договорённость")
     data = ExpenseIn(
         description="Первый платёж",
@@ -187,7 +255,7 @@ def test_reviewed_bot_expense_can_be_consumed_into_plan(client, headers, categor
         note="Счёт № 15",
     )
     with sessions() as db, db.begin():
-        expense = s.add_expense(db, 111, data, needs_review=True)
+        expense = s.add_expense(db, 111, data)
 
     result = post(
         client,
@@ -205,14 +273,18 @@ def test_reviewed_bot_expense_can_be_consumed_into_plan(client, headers, categor
     assert saved["paid_amount"] == "100000.00"
     assert saved["paid_on"] == "2027-05-15"
     assert saved["payment_status"] == "partial"
-    assert saved["title"] == "Двери · включает 100000 Первый платёж"
-    assert saved["note"] == "Договорённость\n\nСчёт № 15"
-    assert client.get("/v1/expenses", headers=headers).json() == []
-    assert client.get(f"/v1/expenses/{expense['id']}", headers=headers).status_code == 404
+    assert saved["title"] == "Двери"
+    assert saved["note"] == "Договорённость"
+    assert client.get("/v1/expenses", headers=headers).json()[0]["plan_id"] == plan["id"]
+    assert (
+        client.get(f"/v1/expenses/{expense['id']}", headers=headers).json()["note"] == "Счёт № 15"
+    )
     assert report(client, headers)["months"][0]["actual"] == "100000.00"
 
 
-def test_consuming_expense_adds_amount_to_existing_plan_payment(client, headers, category, sessions):
+def test_assigning_expense_adds_amount_to_existing_plan_payment(
+    client, headers, category, sessions
+):
     plan = make_plan(client, headers, category)
     plan = post(
         client,
@@ -228,7 +300,7 @@ def test_consuming_expense_adds_amount_to_existing_plan_payment(client, headers,
         paid_on="2027-05-15",
     )
     with sessions() as db, db.begin():
-        expense = s.add_expense(db, 111, data, needs_review=True)
+        expense = s.add_expense(db, 111, data)
 
     result = post(
         client,
@@ -244,12 +316,10 @@ def test_consuming_expense_adds_amount_to_existing_plan_payment(client, headers,
 
     assert result.status_code == 200, result.text
     assert result.json()["paid_amount"] == "5500.00"
-    assert result.json()["title"] == "Двери · включает 3500 Первый платёж"
+    assert result.json()["title"] == "Двери"
 
 
-def test_consuming_expense_rejects_description_longer_than_plan_limit(
-    client, headers, category, sessions
-):
+def test_assigning_expense_preserves_long_title(client, headers, category, sessions):
     plan = make_plan(client, headers, category, title="П" * 495)
     data = ExpenseIn(
         description="Оплата",
@@ -258,7 +328,7 @@ def test_consuming_expense_rejects_description_longer_than_plan_limit(
         paid_on="2027-05-15",
     )
     with sessions() as db, db.begin():
-        expense = s.add_expense(db, 111, data, needs_review=True)
+        expense = s.add_expense(db, 111, data)
 
     result = post(
         client,
@@ -272,37 +342,37 @@ def test_consuming_expense_rejects_description_longer_than_plan_limit(
         },
     )
 
-    assert result.status_code == 400
-    assert "длиннее 500 символов" in result.json()["detail"]
+    assert result.status_code == 200
     assert client.get(f"/v1/plans/{plan['id']}", headers=headers).json()["title"] == "П" * 495
     assert client.get(f"/v1/expenses/{expense['id']}", headers=headers).status_code == 200
 
 
-def test_reviewed_expense_can_be_left_independent(client, headers, category, sessions):
-    data = ExpenseIn(
-        description="Самостоятельный расход",
-        category_id=category["id"],
-        amount="100000",
-        paid_on="2027-05-15",
+def test_create_plan_then_reassign_payment(client, headers, category):
+    e = make_expense(client, headers, category, amount="1800", planned_amount="2250")
+    path = "/v1/expenses/" + e["id"]
+    created = post(client, headers, path + "/new-plan", "new", {"version": e["version"]}).json()
+    assert created["remaining_amount"] == "450.00"
+    assert created["due_month"] == "2027-05-01"
+    assert (
+        post(client, headers, path + "/new-plan", "stale", {"version": e["version"]}).status_code
+        == 409
     )
-    with sessions() as db, db.begin():
-        expense = s.add_expense(db, 111, data, needs_review=True)
-
-    result = post(
+    assert len(client.get("/v1/plans", headers=headers).json()) == 1
+    other = make_plan(client, headers, category, expected="1000")
+    e = client.get(path, headers=headers).json()
+    moved = post(
         client,
         headers,
-        f"/v1/expenses/{expense['id']}/resolve-review",
-        "resolve-review-expense",
-        {"version": expense["version"]},
-    )
-    assert result.status_code == 200, result.text
-    assert result.json()["needs_review"] is False
-    assert (
-        client.get(f"/v1/expenses/{expense['id']}", headers=headers).json()["amount"] == "100000.00"
-    )
+        path + "/apply-to-plan",
+        "move",
+        {"expense_version": e["version"], "plan_version": other["version"], "plan_id": other["id"]},
+    ).json()
+    assert moved["payment_status"] == "overpaid"
+    assert client.get("/v1/plans/" + created["id"], headers=headers).json()["paid_amount"] == "0.00"
+    assert report(client, headers)["months"][0]["actual"] == "1800.00"
 
 
-def test_consuming_expense_keeps_later_plan_payment_date(client, headers, category, sessions):
+def test_assigning_expense_keeps_later_plan_payment_date(client, headers, category, sessions):
     plan = make_plan(client, headers, category)
     recorded = post(
         client,
@@ -318,7 +388,7 @@ def test_consuming_expense_keeps_later_plan_payment_date(client, headers, catego
         paid_on="2027-05-15",
     )
     with sessions() as db, db.begin():
-        expense = s.add_expense(db, 111, data, needs_review=True)
+        expense = s.add_expense(db, 111, data)
 
     saved = post(
         client,
@@ -742,3 +812,43 @@ def test_settings_require_positive_user_allowlist():
         api_token="test-token-with-at-least-32-characters", allowed_telegram_user_ids=" 111, 222 "
     )
     assert config.allowed_ids == {111, 222}
+
+
+def test_finalization_locks_receipted_payment_until_reopened(client, headers, category):
+    plan = make_plan(client, headers, category)
+    other = make_plan(client, headers, category, "other")
+    payment = post(
+        client,
+        headers,
+        f"/v1/plans/{plan['id']}/payment",
+        "record",
+        {"amount": "300", "paid_on": "2027-05-01", "version": 1, "finalize": True},
+    ).json()
+    path = "/v1/expenses/" + payment["expense_id"]
+    doc = client.post(
+        path + "/documents",
+        headers={**headers, "Idempotency-Key": "file", "Content-Type": "application/pdf"},
+        params={"filename": "receipt.pdf"},
+        content=b"%PDF-1.4 receipt",
+    ).json()
+    move = {"plan_id": other["id"], "expense_version": 1, "plan_version": 1}
+    assert post(client, headers, path + "/apply-to-plan", "locked", move).status_code == 409
+    assert (
+        post(client, headers, path + "/delete", "delete-locked", {"version": 1}).status_code == 409
+    )
+    assert (
+        post(
+            client,
+            headers,
+            f"/v1/plans/{plan['id']}/reopen",
+            "unlock",
+            {"version": payment["version"]},
+        ).status_code
+        == 200
+    )
+    assert post(client, headers, path + "/apply-to-plan", "move", move).status_code == 200
+    assert client.get(path + "/documents", headers=headers).json()[0]["id"] == doc["id"]
+    assert (
+        client.get(f"/v1/plans/{other['id']}/expenses", headers=headers).json()[0]["document_count"]
+        == 1
+    )

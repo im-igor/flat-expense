@@ -59,10 +59,18 @@ async def store_incoming_file(bot, api, update):
         raise
     if len(content) > MAX_DOCUMENT_BYTES:
         return "Файл больше 20 МБ и не был сохранён."
-    source = "forwarded" if (message.get("forward_origin") or message.get("forward_from")) else "telegram"
+    source = (
+        "forwarded"
+        if (message.get("forward_origin") or message.get("forward_from"))
+        else "telegram"
+    )
     response = await api.post(
         "/internal/telegram/documents",
-        params={"filename": filename, "note": (message.get("caption") or "")[:500], "source": source},
+        params={
+            "filename": filename,
+            "note": (message.get("caption") or "")[:500],
+            "source": source,
+        },
         content=content,
         headers={
             "Content-Type": content_type,
@@ -71,7 +79,8 @@ async def store_incoming_file(bot, api, update):
         },
     )
     if response.is_success:
-        return "Документ сохранён. Откройте нужную оплату или план в веб-интерфейсе и прикрепите его из блока «Документы из Telegram»."
+        message["stored_document_id"] = response.json()["id"]
+        return None
     if response.status_code < 500:
         try:
             detail = response.json().get("detail", "Не удалось сохранить файл.")
@@ -134,23 +143,28 @@ async def run():
                     log.info("Telegram polling работает; соединение с API проверено.")
                     connected = True
                 for update in updates:
-                    result = await api.post(
-                        "/internal/telegram/update",
-                        json=update.model_dump(
-                            mode="json", by_alias=True, exclude_none=True
-                        ),
-                    )
-                    result.raise_for_status()
-                    payload = result.json()
+                    data = update.model_dump(mode="json", by_alias=True, exclude_none=True)
+                    status = None
                     if (
                         update.message
                         and update.message.chat.type == "private"
                         and update.message.from_user.id in config.allowed_ids
-                        and (update.message.document or update.message.photo)
+                        and update.message.chat.id == update.message.from_user.id
+                        and incoming_file(data)
                     ):
-                        status = await store_incoming_file(bot, api, update.model_dump(mode="json", by_alias=True, exclude_none=True))
-                        if status:
-                            payload["messages"].append({"text": status})
+                        status = await store_incoming_file(bot, api, data)
+                    result = await api.post("/internal/telegram/update", json=data)
+                    result.raise_for_status()
+                    payload = result.json()
+                    if status:
+                        payload["messages"].append({"text": status})
+                    elif (
+                        data.get("message", {}).get("stored_document_id")
+                        and not payload["messages"]
+                    ):
+                        payload["messages"].append(
+                            {"text": "Документ сохранён. Распределите его при входе в журнал."}
+                        )
                     if payload.get("callback_query_id"):
                         try:
                             await bot.answer_callback_query(payload["callback_query_id"])

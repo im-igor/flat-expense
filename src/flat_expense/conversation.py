@@ -1,8 +1,8 @@
 """Durable bot conversations. No Telegram network calls in this module."""
 
-import re
 from datetime import date
 from decimal import Decimal
+from hashlib import blake2b
 from uuid import uuid4
 
 from pydantic import ValidationError
@@ -37,7 +37,7 @@ def rub(value):
 def expense_card(item):
     return (
         f"{'Удалённый расход' if item['deleted'] else 'Расход'}\n{item['description']}\n"
-        f"План: {rub(item['planned_amount'])}\nОплачено: {rub(item['amount'])} · {item['paid_on']}\n"
+        f"{item.get('plan_title') or 'Ожидает распределения'}\nОплачено: {rub(item['amount'])} · {item['paid_on']}\n"
         f"{item['category']}\n"
         f"{item['note']}"
     )
@@ -48,7 +48,8 @@ def plan_card(item):
         "planned": "План",
         "partial": "Частично оплачено",
         "paid": "Оплачено",
-        "finalized": "Оплачено",
+        "finalized": "Финализировано",
+        "overpaid": "Перерасход",
     }.get(item.get("payment_status"), "План")
     return (
         f"{'Архив' if item['archived'] else 'План'}: {item['title']}\n{item['category']}\n"
@@ -64,12 +65,15 @@ def plan_choice_label(item):
 
 
 class Conversation:
-    def __init__(self, db, owner, ai=None):
+    def __init__(self, db, owner, ai=None, *, chat_id):
         self.db, self.owner = db, owner
         self.ai = ai
-        self.draft = db.scalar(select(Draft).where(Draft.id == 1).with_for_update())
+        # Shared ledger, private drafts. Never attach a receipt from another chat.
+        digest = blake2b(str(chat_id).encode(), digest_size=8, person=b"expense-draft").digest()
+        draft_id = int.from_bytes(digest, signed=True)
+        self.draft = db.scalar(select(Draft).where(Draft.id == draft_id).with_for_update())
         if self.draft is None:
-            self.draft = Draft(id=1, data={})
+            self.draft = Draft(id=draft_id, data={})
             db.add(self.draft)
             db.flush()
         self.data = dict(self.draft.data)
@@ -83,10 +87,7 @@ class Conversation:
         self.draft.data = {}
 
     def ensure_categories(self):
-        if (
-            self.db.scalar(select(Category.id).limit(1))
-            is None
-        ):
+        if self.db.scalar(select(Category.id).limit(1)) is None:
             s.seed_categories(self.db, self.owner)
 
     def cb(self, label, value):
@@ -95,7 +96,7 @@ class Conversation:
     def home(self):
         return message(
             "Быстрый ввод: сначала сумма, затем описание. Например: «3 731,15 штукатурка и 3 мешка клея». "
-            "Бот сразу предложит категории из планов; перед записью проверьте карточку.\n\n"
+            "Бот предложит подходящие планы; перед записью проверьте карточку.\n\n"
             + "Учёт расходов на квартиру\n\nКаждая оплата хранится отдельно. План и фактическая цена покупки не считаются оплатой.\n\n/expense — расход\n/plan — будущая покупка\n/expenses — последние расходы\n/plans — будущие планы\n/month — текущий месяц (или /month 2027-06)\n/forecast — прогноз\n/undated — планы без даты\n/deleted — удалённые расходы\n/archive — архив планов\n/categories — категории\n/cancel — отменить ввод",
             [
                 [button("Записать расход", "new:expense"), button("Добавить план", "new:plan")],
@@ -123,66 +124,35 @@ class Conversation:
                 "Для будущей покупки используйте /plan."
             )
         self.ensure_categories()
-        plans = [
-            plan
-            for plan in s.list_plans(self.db, self.owner, limit=100)
-            if plan["payment_status"] not in ("paid", "finalized")
-        ]
-        plan_suggestions = self.fast_plan_suggestions(result["values"]["description"], plans)
-        category_suggestions = []
-        for identifier in plan_suggestions:
-            plan = next((item for item in plans if item["id"] == identifier), None)
-            if plan and plan["category_id"] not in category_suggestions:
-                category_suggestions.append(plan["category_id"])
+        values = result["values"]
+        plans = s.suggest_plans(
+            self.db,
+            self.owner,
+            values["description"],
+            s.minor(values["amount"]),
+            date.fromisoformat(values["paid_on"]),
+        )
+        category_suggestions = list(dict.fromkeys(p["category_id"] for p in plans))
         self.data = {
             "mode": "expense",
             "quick": True,
             "step": "category",
             "values": result["values"],
-            "plan_suggestions": plan_suggestions,
             "category_suggestions": category_suggestions,
         }
         return self.next_missing()
 
-    @staticmethod
-    def _search_terms(text):
-        ignored = {"оплат", "покуп", "расхо", "товар", "штука"}
-        return {
-            word[:6]
-            for word in re.findall(r"[а-яёa-z]+", text.lower())
-            if len(word) >= 5 and word[:6] not in ignored
-        }
-
-    def fast_plan_suggestions(self, description, plans):
-        """Match plan subjects locally; this deliberately never calls the AI model."""
-        query_terms = self._search_terms(description)
-        if not query_terms:
-            return []
-        ranked = []
-        for plan in plans:
-            document = " ".join(
-                str(plan.get(field) or "") for field in ("title", "category", "note")
-            )
-            shared = query_terms & self._search_terms(document)
-            if shared:
-                ranked.append((len(shared), plan["id"]))
-        ranked.sort(key=lambda item: (-item[0], item[1]))
-        return [identifier for _score, identifier in ranked[:3]]
-
-    def suggested_plans(self):
-        """Read suggestions again so archived or removed plans never appear in a draft."""
-        result = []
-        for identifier in self.data.get("plan_suggestions", []):
-            if not isinstance(identifier, str):
-                continue
-            plan = self.db.get(Plan, identifier)
-            if (
-                plan
-                and not plan.archived
-                and plan.payment_status not in ("paid", "finalized")
-            ):
-                result.append(plan)
-        return result
+    def payment_choices(self):
+        v = self.data["values"]
+        plans = s.suggest_plans(
+            self.db,
+            self.owner,
+            v["description"],
+            s.minor(v["amount"]),
+            date.fromisoformat(v["paid_on"]),
+            v.get("category_id"),
+        )
+        return [[self.cb(plan_choice_label(p), "suggest:" + p["id"])] for p in plans]
 
     @staticmethod
     def _plan_matches_query(plan, query):
@@ -197,7 +167,7 @@ class Conversation:
         plans = [
             plan
             for plan in s.list_plans(self.db, self.owner, limit=10000)
-            if plan["payment_status"] not in ("paid", "finalized")
+            if plan["payment_status"] != "finalized"
         ]
         if category_id:
             category = s.owned(self.db, Category, self.owner, category_id)
@@ -235,28 +205,12 @@ class Conversation:
         plan = next((item for item in plans if item["id"] == identifier), None)
         if plan is None:
             raise s.DomainError("Этот план больше не найден. Выполните поиск ещё раз.")
-        values = self.data["values"]
-        self.data = {
-            "mode": "pay_plan",
-            "step": "confirm",
-            "values": {"amount": values["amount"], "paid_on": values["paid_on"]},
-            "id": plan["id"],
-            "version": plan["version"],
-        }
-        self.save()
-        return self.prompt()
+        return self.select_payment_plan(identifier)
 
-    def use_plan_suggestion(self, identifier):
-        if identifier not in self.data.get("plan_suggestions", []):
-            raise s.DomainError("Этот вариант больше неактуален.")
-        plan = s.owned(self.db, Plan, self.owner, identifier)
-        if plan.archived or plan.payment_status in ("paid", "finalized"):
-            raise s.DomainError("Этот вариант больше нельзя оплатить.")
-        values = self.data["values"]
-        values["category_id"] = plan.category_id
-        self.data["values"] = values
-        self.data["selected_plan_id"] = plan.id
-        self.data["selected_plan_version"] = plan.version
+    def select_payment_plan(self, identifier):
+        plan = s.locked_plan(self.db, self.owner, identifier)
+        self.data.update(mode="pay_plan", id=plan.id, version=plan.version)
+        return self.advance("confirm")
 
     def next_missing(self):
         values = self.data["values"]
@@ -308,12 +262,16 @@ class Conversation:
             description = v.get("description", "")
             rows = [
                 [self.cb("Искать: " + description, "searchtext")],
-                [self.cb("Сохранить отдельным расходом", "standalone")],
+                [self.cb("Вернуться к расходу", "standalone")],
             ]
             categories = list(
-                self.db.scalars(select(Category).where(Category.parent_id.is_(None)).order_by(Category.name))
+                self.db.scalars(
+                    select(Category).where(Category.parent_id.is_(None)).order_by(Category.name)
+                )
             )
-            rows.extend([[self.cb(category.name, "searchcat:" + category.id)] for category in categories])
+            rows.extend(
+                [[self.cb(category.name, "searchcat:" + category.id)] for category in categories]
+            )
             return message(
                 "Найдите открытый план. Отправьте слово из названия, примечания или категории, "
                 "либо выберите категорию.",
@@ -330,7 +288,7 @@ class Conversation:
                 [self.cb("Вся категория: " + parent.name, "searchall:" + parent.id)],
                 *[[self.cb(category.name, "searchcat:" + category.id)] for category in children],
                 [self.cb("К списку категорий", "searchagain")],
-                [self.cb("Сохранить отдельным расходом", "standalone")],
+                [self.cb("Вернуться к расходу", "standalone")],
             ]
             return message("Уточните категорию плана.", rows)
         if step == "plan_results":
@@ -349,7 +307,7 @@ class Conversation:
             ]
             rows += [
                 [self.cb("Искать другое", "searchagain")],
-                [self.cb("Сохранить отдельным расходом", "standalone")],
+                [self.cb("Вернуться к расходу", "standalone")],
             ]
             return message(
                 "Выберите план для зачисления оплаты:"
@@ -364,6 +322,11 @@ class Conversation:
         if step == "description" and v.get("description"):
             rows.append([self.cb("Оставить название покупки", "keep")])
         if step in ("category", "subcategory"):
+            if step == "category" and self.data["mode"] == "expense" and v.get("description"):
+                rows.extend(self.payment_choices())
+                if rows:
+                    prompts["category"] = "Выберите план или категорию для нового расхода."
+                rows.append([self.cb("Найти план", "findplan")])
             if step == "category" and self.data.get("category_suggestions"):
                 suggested = []
                 for identifier in self.data["category_suggestions"]:
@@ -385,9 +348,7 @@ class Conversation:
             parent = self.data.get("parent") if step == "subcategory" else None
             items = list(
                 self.db.scalars(
-                    select(Category)
-                    .where(Category.parent_id == parent)
-                    .order_by(Category.name)
+                    select(Category).where(Category.parent_id == parent).order_by(Category.name)
                 )
             )
             page = self.data.get("page", 0)
@@ -403,40 +364,36 @@ class Conversation:
                 plan = s.owned(self.db, Plan, self.owner, self.data["id"])
                 total = s.plan_amount_minor(plan)
                 payment = s.minor(v["amount"])
-                after = plan.paid_amount_minor + payment
+                after = s.payment_totals(self.db, [plan.id]).get(plan.id, (0,))[0] + payment
                 remaining = None if total is None else max(0, total - after)
                 text = (
-                    f"Записать оплату в план?\n{plan.title}\n"
+                    f"Записать оплату в план?\n{plan.title}\n{v.get('description', '')}\n"
                     f"План: {rub(s.money(total))}\n"
                     f"Новая оплата: {rub(v['amount'])} · {v['paid_on']}\n"
                     f"Будет оплачено: {rub(s.money(after))} · Осталось: {rub(s.money(remaining))}"
                 )
-                rows = [[self.cb("Сохранить оплату", "planpay:open")]]
-                if total is None or after < total:
-                    rows[0] = [
-                        self.cb("Внести ещё сумму", "planpay:open"),
-                        self.cb("Финализировать", "planpay:finalize"),
-                    ]
+                rows = [
+                    [self.cb("Сохранить оплату", "planpay:open")],
+                    [self.cb("Сохранить и финализировать", "planpay:finalize")],
+                    [self.cb("Отменить ввод", "cancel")],
+                ]
                 return message(text, rows)
             cat = s.category_view(
                 self.db, s.owned(self.db, Category, self.owner, v["category_id"])
             )["path"]
             if self.data["mode"].endswith("expense"):
-                planned = v.get("planned_amount") or v["amount"]
-                text = f"Сохранить расход?\n{v['description']}\nПлан: {rub(planned)}\nОплачено: {rub(v['amount'])} · {v['paid_on']}\n{cat}\n{v.get('note', '')}"
+                text = f"Сохранить расход?\n{v['description']}\nОплачено: {rub(v['amount'])} · {v['paid_on']}\n{cat}\n{v.get('note', '')}"
                 if self.data.get("ai_suggested"):
                     text += "\n\nЧерновик подготовлен с ИИ. Проверьте сумму, дату и категорию."
-                if self.data.get("plan_suggestions"):
-                    text += (
-                        "\n\nМожно найти план и зачислить оплату в него прямо здесь "
-                        "или после сохранения перетащите оплату на подходящий план в веб-интерфейсе."
-                    )
+                if self.data["mode"] == "expense":
+                    text += "\n\nВыберите план, создайте новый или распределите расход при входе в журнал."
             else:
                 text = f"Сохранить план?\n{v['title']}\n{cat}\nПлан: {rub(v.get('expected'))}\nФактическая цена: {rub(v.get('agreed'))}\nМесяц: {(v.get('due_month') or 'без даты')[:7]}\n{v.get('note', '')}"
             rows = [[self.cb("Подтвердить", "confirm"), self.cb("Отменить", "cancel")]]
-            if self.data["mode"].endswith("expense"):
-                rows += [
-                    [self.cb("Найти план", "findplan")],
+            if self.data["mode"] == "expense":
+                rows = self.payment_choices() + [
+                    [self.cb("Найти план", "findplan"), self.cb("Создать новый план", "makeplan")],
+                    [self.cb("Распределить позже", "confirm"), self.cb("Отменить", "cancel")],
                     [
                         self.cb("Изменить сумму", "change:amount"),
                         self.cb("Изменить дату", "change:paid_on"),
@@ -525,6 +482,11 @@ class Conversation:
         return self.advance(next_step)
 
     def confirm(self):
+        # process_update turns domain errors into replies. Roll back partial writes first.
+        with self.db.begin_nested():
+            return self.save_confirmed()
+
+    def save_confirmed(self):
         v, mode = self.data["values"], self.data["mode"]
         if mode == "pay_plan":
             item = s.record_plan_payment(
@@ -535,7 +497,10 @@ class Conversation:
                 date.fromisoformat(v["paid_on"]),
                 self.data["version"],
                 self.data.get("finalize", False),
+                v.get("description"),
+                v.get("note", ""),
             )
+            self.attach_receipts(item["expense_id"])
             self.clear()
             return self.show_plan(item["id"])
         if mode.endswith("expense"):
@@ -543,8 +508,13 @@ class Conversation:
             item = (
                 s.update_expense(self.db, self.owner, self.data["id"], data, self.data["version"])
                 if mode.startswith("edit")
-                else s.add_expense(self.db, self.owner, data, needs_review=True)
+                else s.add_expense(self.db, self.owner, data)
             )
+            self.attach_receipts(item["id"])
+            if self.data.get("create_plan"):
+                plan = s.plan_from_expense(self.db, self.owner, item["id"], item["version"])
+                self.clear()
+                return self.show_plan(plan["id"])
             self.clear()
             return self.show_expense(item["id"])
         data = PlanIn.model_validate(v)
@@ -555,6 +525,10 @@ class Conversation:
         )
         self.clear()
         return self.show_plan(item["id"])
+
+    def attach_receipts(self, expense_id):
+        for doc in self.data.get("receipts", []):
+            s.attach_document(self.db, self.owner, doc, "expense", expense_id)
 
     def show_expense(self, identifier):
         item = s.expense_view(self.db, s.owned(self.db, Expense, self.owner, identifier))
@@ -578,6 +552,10 @@ class Conversation:
                     button("Удалить", f"askdele:{identifier}:{item['version']}"),
                 ],
             ]
+        if item["plan_id"] and not item["deleted"]:
+            rows = [[b for b in row if b["text"] not in ("План", "Категория")] for row in rows]
+        if item["plan_id"]:
+            item["plan_title"] = self.db.get(Plan, item["plan_id"]).title
         return message(expense_card(item), rows)
 
     def show_plan(self, identifier):
@@ -586,7 +564,7 @@ class Conversation:
             rows = [[button("Восстановить", f"restorep:{identifier}:{item['version']}")]]
         else:
             payment_actions = []
-            if item["payment_status"] not in ("paid", "finalized"):
+            if item["payment_status"] != "finalized":
                 payment_actions = [
                     button("Внести сумму", "payp:" + identifier),
                 ]
@@ -606,11 +584,16 @@ class Conversation:
             ]
             if payment_actions:
                 rows.insert(0, payment_actions)
-        return message(plan_card(item), rows)
+        payments = s.list_expenses(self.db, self.owner, plan_id=identifier, limit=None)
+        history = "".join(
+            f"\n{e['paid_on']} · {rub(e['amount'])} · {e['description']} · файлов {e['document_count']}"
+            for e in payments
+        )
+        return message(plan_card(item) + history, rows)
 
     def start_plan_payment(self, identifier):
         plan = s.owned(self.db, Plan, self.owner, identifier)
-        if plan.archived or plan.payment_status in ("paid", "finalized"):
+        if plan.archived or plan.finalized:
             raise s.DomainError("Этот план уже закрыт.")
         self.data = {
             "mode": "pay_plan",
@@ -726,7 +709,7 @@ class Conversation:
             names = [
                 p["title"] + " · " + rub(p["agreed"] or p["expected"])
                 for p in plans
-                if not p["due_month"]
+                if not p["due_month"] and p["payment_status"] in ("partial", "planned")
             ]
             return message(
                 "Без даты:\n" + "\n".join(names) if names else "Все открытые планы имеют дату."
@@ -750,18 +733,17 @@ class Conversation:
                 return message("Ввод отменён.")
             if action == "confirm" and step == "confirm":
                 return self.confirm()
-            if action == "planpay" and step == "confirm":
-                if self.data["mode"] == "pay_plan":
-                    self.data["finalize"] = parts[3] == "finalize"
-                else:
-                    self.data["plan_finalize"] = parts[3] == "finalize"
+            if action == "planpay" and step == "confirm" and self.data["mode"] == "pay_plan":
+                self.data["finalize"] = parts[3] == "finalize"
                 return self.confirm()
-            if action == "detachplan" and step == "confirm":
-                self.data.pop("selected_plan_id", None)
-                self.data.pop("selected_plan_version", None)
-                return self.advance("confirm")
-            if action == "findplan" and step == "confirm" and self.data["mode"].endswith("expense"):
-                return self.start_plan_search()
+            if self.data["mode"] == "expense" and step in ("category", "confirm"):
+                if action == "suggest":
+                    return self.select_payment_plan(parts[3])
+                if action == "makeplan" and step == "confirm":
+                    self.data["create_plan"] = True
+                    return self.confirm()
+                if action == "findplan":
+                    return self.start_plan_search()
             if action == "searchtext" and step == "plan_search":
                 return self.show_plan_search_results(self.data["values"].get("description", ""))
             if action == "searchcat" and step in ("plan_search", "plan_category"):
@@ -778,7 +760,7 @@ class Conversation:
             if action == "searchagain" and step in ("plan_category", "plan_results"):
                 return self.start_plan_search()
             if action == "standalone" and step in ("plan_search", "plan_category", "plan_results"):
-                return self.advance("confirm")
+                return self.next_missing()
             if action == "change" and step == "confirm" and self.data["mode"].endswith("expense"):
                 field = parts[3]
                 if field in ("amount", "paid_on", "description", "category", "note"):
@@ -862,7 +844,7 @@ def process_update(db, allowed_ids, update, ai=None):
         raise s.DomainError("Отсутствует update_id.")
 
     def run():
-        conversation = Conversation(db, APP_SCOPE, ai=ai)
+        conversation = Conversation(db, APP_SCOPE, ai=ai, chat_id=telegram_user_id)
         try:
             if callback:
                 reply = conversation.callback(callback.get("data", ""))
@@ -871,11 +853,27 @@ def process_update(db, allowed_ids, update, ai=None):
                     conversation.command(text) if text.startswith("/") else conversation.input(text)
                 )
             elif msg.get("document") or msg.get("photo"):
-                return {"chat_id": telegram_user_id, "messages": [], "callback_query_id": None}
+                receipt = msg.get("stored_document_id")
+                caption = msg.get("caption", "")
+                if (
+                    receipt
+                    and not conversation.data
+                    and extract_leading_payment(caption, s.today())["is_expense"]
+                ):
+                    reply = conversation.quick_expense(caption)
+                elif (
+                    receipt
+                    and not caption
+                    and conversation.data.get("mode") in ("expense", "pay_plan")
+                ):
+                    reply = conversation.prompt()
+                else:
+                    return {"chat_id": telegram_user_id, "messages": [], "callback_query_id": None}
+                conversation.data["receipts"] = [*conversation.data.get("receipts", []), receipt]
+                conversation.draft.data = dict(conversation.data)
+                reply["text"] = "Чек прикрепится при сохранении оплаты.\n" + reply["text"]
             else:
-                reply = message(
-                    "Поддерживаются текст, PDF, изображения, DOCX и XLSX."
-                )
+                reply = message("Поддерживаются текст, PDF, изображения, DOCX и XLSX.")
         except (s.DomainError, ValidationError) as error:
             text = (
                 str(error)

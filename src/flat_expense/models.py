@@ -49,9 +49,7 @@ class Plan(Base):
     expected_minor: Mapped[int | None] = mapped_column(BigInteger)
     agreed_minor: Mapped[int | None] = mapped_column(BigInteger)
     due_month: Mapped[date | None] = mapped_column(Date)
-    paid_amount_minor: Mapped[int] = mapped_column(BigInteger, default=0)
-    paid_on: Mapped[date | None] = mapped_column(Date)
-    payment_status: Mapped[str] = mapped_column(String(20), default="planned")
+    finalized: Mapped[bool] = mapped_column(default=False)
     note: Mapped[str] = mapped_column(String(4000), default="")
     archived: Mapped[bool] = mapped_column(default=False)
     version: Mapped[int] = mapped_column(default=1)
@@ -71,7 +69,7 @@ class Expense(Base):
     category_id: Mapped[str] = mapped_column(ForeignKey("categories.id"))
     description: Mapped[str] = mapped_column(String(500))
     note: Mapped[str] = mapped_column(String(4000), default="")
-    needs_review: Mapped[bool] = mapped_column(default=False)
+    plan_id: Mapped[str | None] = mapped_column(ForeignKey("plans.id"), index=True)
     deleted: Mapped[bool] = mapped_column(default=False)
     version: Mapped[int] = mapped_column(default=1)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -130,7 +128,7 @@ class RequestLog(Base):
 
 class Draft(Base):
     __tablename__ = "drafts"
-    id: Mapped[int] = mapped_column(primary_key=True, default=1)
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
     data: Mapped[dict] = mapped_column(JSON, default=dict)
 
 

@@ -118,7 +118,7 @@ function notify(text) {
   toastTimer = setTimeout(() => $('#toast').classList.add('hidden'), 4200);
 }
 function showError(error) {
-  const box = $('#global-error');
+  const box = $('#assignment[open] #assignment-error') || $('#global-error');
   box.textContent = error.message || 'Не удалось загрузить данные. Попробуйте обновить страницу.';
   box.classList.remove('hidden');
 }
@@ -167,6 +167,7 @@ async function loadData() {
   $('#global-error').classList.add('hidden');
   render();
   await loadReport();
+  await syncAssignments();
 }
 async function loadReport() {
   const sequence = ++state.reportSequence;
@@ -189,7 +190,9 @@ function categoryPath(id) { return state.categories.find(c => c.id === id)?.path
 function planAmount(plan) { return plan.planned_amount ?? plan.agreed ?? plan.expected; }
 function planStatus(plan) {
   if (plan.archived) return '<span class="badge gray">В архиве</span>';
-  if (['paid','finalized'].includes(plan.payment_status)) return '<span class="badge paid">Оплачено</span>';
+  if (plan.payment_status==='finalized') return '<span class="badge paid">Финализировано</span>';
+  if (plan.payment_status==='overpaid') return '<span class="badge amber">Перерасход</span>';
+  if (plan.payment_status==='paid') return '<span class="badge paid">Оплачено</span>';
   if (plan.payment_status === 'partial') return '<span class="badge amber">Частично оплачено</span>';
   if (planAmount(plan) === null) return '<span class="badge amber">Без оценки</span>';
   if (plan.due_month && plan.due_month.slice(0,7) < state.today.slice(0,7)) return '<span class="badge amber">Перенести месяц</span>';
@@ -222,11 +225,11 @@ function metrics() {
   const expenses = state.expenses.filter(e => !e.deleted);
   const plans = state.plans.filter(p => !p.archived);
   const pastLoan=state.loan.filter(row=>row.payment_date<=state.today), futureLoan=state.loan.filter(row=>row.payment_date>state.today);
-  const paidWithoutLoan=expenses.reduce((sum,e)=>sum+cents(e.amount),0n)+plans.reduce((sum,p)=>sum+cents(p.paid_amount),0n), paidLoan=pastLoan.reduce((sum,row)=>sum+cents(row.total),0n), paid=paidWithoutLoan+paidLoan;
+  const paidWithoutLoan=expenses.reduce((sum,e)=>sum+cents(e.amount),0n), paidLoan=pastLoan.reduce((sum,row)=>sum+cents(row.total),0n), paid=paidWithoutLoan+paidLoan;
   const plannedWithoutLoan=plans.reduce((sum,p)=>sum+cents(p.remaining_amount),0n), plannedLoan=futureLoan.reduce((sum,row)=>sum+cents(row.total),0n), remaining=plannedWithoutLoan+plannedLoan;
-  const unpriced = plans.filter(p => planAmount(p) === null).length;
+  const unpriced = plans.filter(p => p.remaining_amount === null).length;
   const month = state.today.slice(0,7);
-  const currentActualWithoutLoan=expenses.filter(e=>e.paid_on.startsWith(month)).reduce((s,e)=>s+cents(e.amount),0n)+plans.filter(p=>p.paid_on?.startsWith(month)).reduce((s,p)=>s+cents(p.paid_amount),0n), currentActualLoan=pastLoan.filter(row=>row.payment_date.startsWith(month)).reduce((s,row)=>s+cents(row.total),0n);
+  const currentActualWithoutLoan=expenses.filter(e=>e.paid_on.startsWith(month)).reduce((s,e)=>s+cents(e.amount),0n), currentActualLoan=pastLoan.filter(row=>row.payment_date.startsWith(month)).reduce((s,row)=>s+cents(row.total),0n);
   const currentPlannedWithoutLoan=plans.filter(p=>p.due_month?.startsWith(month)).reduce((s,p)=>s+cents(p.remaining_amount),0n), currentPlannedLoan=futureLoan.filter(row=>row.payment_date.startsWith(month)).reduce((s,row)=>s+cents(row.total),0n);
   const currentWithoutLoan=currentActualWithoutLoan+currentPlannedWithoutLoan, currentLoan=currentActualLoan+currentPlannedLoan;
   return `<div class="metrics">
@@ -262,7 +265,7 @@ function chartMarkup(report) {
   return svg + '</svg>';
 }
 function renderOverview() {
-  const plans = state.plans.filter(p => !p.archived);
+  const plans = state.plans.filter(p => !p.archived&&['planned','partial'].includes(p.payment_status));
   const undated = plans.filter(p => !p.due_month);
   const overdue = plans.filter(p => p.due_month && p.due_month.slice(0,7) < state.today.slice(0,7));
   const currentMonth=state.today.slice(0,7), nextMonth=addMonths(currentMonth,1);
@@ -276,7 +279,7 @@ function renderOverview() {
       <div class="chart-wrap">${report ? chartMarkup(report)+'<div id="chart-tooltip" class="chart-tooltip hidden" role="status"></div>' : '<div class="empty-small">Загружаю прогноз…</div>'}</div><div class="chart-legend"><span><i class="legend-dot"></i>Оплачено</span><span><i class="legend-dot planned"></i>Запланировано</span><span class="chart-scope-label">График ${state.chartLoanMode==='with'?'с займом':'без займа'}</span><button class="text-button" data-action="move-period">До переезда</button></div>
       ${report ? `<details class="month-details"><summary>Точные суммы по месяцам · с займом и без</summary><div class="table-scroll"><table><thead><tr><th>Месяц</th><th class="num">Факт без займа</th><th class="num">План без займа</th><th class="num">Факт с займом</th><th class="num">План с займом</th><th class="num">Без оценки</th></tr></thead><tbody>${report.months.map(m => `<tr><td>${esc(monthLabel(m.month))}${m.overdue_plan ? ' <span class="badge amber">Месяц прошёл</span>' : ''}</td><td class="num">${rub(m.actual_without_loan)}</td><td class="num">${rub(m.planned_without_loan)}</td><td class="num bold-num">${rub(m.actual)}</td><td class="num bold-num">${rub(m.planned_remaining)}</td><td class="num">${m.unpriced || '—'}</td></tr>`).join('')}</tbody></table></div></details>` : ''}
     </article>
-    <article class="card upcoming-card"><div class="card-head"><div><h2>Ближайшие планы</h2><p>Плановые затраты на незаконченный текущий и следующий полный месяц</p></div><span class="badge">${upcomingMonths.reduce((sum,value)=>sum+value.items.length,0)} позиций</span></div><div class="upcoming-grid">${upcomingMonths.map(({month,items})=>{const known=items.reduce((sum,item)=>sum+cents(planAmount(item)),0n),unpriced=items.filter(item=>planAmount(item)===null).length;return `<section class="upcoming-month"><div class="upcoming-month-head"><div><strong>${esc(monthLabel(month))}</strong><small>${month===currentMonth?'Текущий незаконченный месяц':'Следующий полный месяц'}</small></div><div><b>${rub(known)}</b>${unpriced?`<small>＋ ${plural(unpriced,'позиция','позиции','позиций')} без оценки</small>`:''}</div></div><div class="compact-list">${items.length?items.map(p=>`<button class="list-row list-click" data-action="edit-plan" data-id="${p.id}"><span class="list-symbol" aria-hidden="true">▤</span><span class="list-body"><strong>${esc(p.title)}</strong><small>${esc(p.category)}</small></span><span class="list-amount">${rub(planAmount(p))}</span></button>`).join(''):'<div class="empty-small">На этот месяц плановых расходов нет.</div>'}</div></section>`;}).join('')}</div><div class="card-tail"><a class="text-button" href="#ledger">Все расходы и планы →</a></div></article>`;
+    <article class="card upcoming-card"><div class="card-head"><div><h2>Ближайшие планы</h2><p>Плановые затраты на незаконченный текущий и следующий полный месяц</p></div><span class="badge">${upcomingMonths.reduce((sum,value)=>sum+value.items.length,0)} позиций</span></div><div class="upcoming-grid">${upcomingMonths.map(({month,items})=>{const known=items.reduce((sum,item)=>sum+cents(item.remaining_amount),0n),unpriced=items.filter(item=>planAmount(item)===null).length;return `<section class="upcoming-month"><div class="upcoming-month-head"><div><strong>${esc(monthLabel(month))}</strong><small>${month===currentMonth?'Текущий незаконченный месяц':'Следующий полный месяц'}</small></div><div><b>${rub(known)}</b>${unpriced?`<small>＋ ${plural(unpriced,'позиция','позиции','позиций')} без оценки</small>`:''}</div></div><div class="compact-list">${items.length?items.map(p=>`<button class="list-row list-click" data-action="edit-plan" data-id="${p.id}"><span class="list-symbol" aria-hidden="true">▤</span><span class="list-body"><strong>${esc(p.title)}</strong><small>${esc(p.category)}</small></span><span class="list-amount">${rub(p.remaining_amount)}</span></button>`).join(''):'<div class="empty-small">На этот месяц плановых расходов нет.</div>'}</div></section>`;}).join('')}</div><div class="card-tail"><a class="text-button" href="#ledger">Все расходы и планы →</a></div></article>`;
 }
 function updateChartTooltip(event) {
   const tooltip=$('#chart-tooltip');
@@ -297,7 +300,7 @@ function pagination(kind, count, page, totalText, pageCount = null) {
   return `<div class="table-foot"><span>${plural(count,'запись','записи','записей')}${totalText ? ' · ' + totalText : ''}</span><div class="pagination"><button class="text-button" data-action="page" data-kind="${kind}" data-page="${current-1}" ${current===0?'disabled':''}>← Назад</button><label class="page-picker"><span class="screen-reader">Страница</span><select data-page-select data-kind="${kind}" aria-label="Перейти к странице">${options}</select></label><button class="text-button" data-action="page" data-kind="${kind}" data-page="${current+1}" ${current+1>=pages?'disabled':''}>Далее →</button></div></div>`;
 }
 function isPastUnpaidPlan(plan) {
-  return !plan.archived && !['paid','finalized'].includes(plan.payment_status) && !!plan.due_month && plan.due_month.slice(0,7)<state.today.slice(0,7);
+  return !plan.archived && !['paid','overpaid','finalized'].includes(plan.payment_status) && !!plan.due_month && plan.due_month.slice(0,7)<state.today.slice(0,7);
 }
 function pastUnpaidPlanSummary() {
   const plans=state.plans.filter(isPastUnpaidPlan);
@@ -305,8 +308,8 @@ function pastUnpaidPlanSummary() {
 }
 function ledgerRows(filters=state.ledgerFilters) {
   const f=filters, search=f.search.toLocaleLowerCase('ru'), category=f.category2||f.category1;
-  const expenses=f.overdue?[]:state.expenses.filter(e=>(f.inactive||!e.deleted)&&categoryMatches(e,category)&&(!f.month||e.paid_on.startsWith(f.month))&&(!search||[e.description,e.note,e.category].join(' ').toLocaleLowerCase('ru').includes(search))).map(e=>({kind:'expense',date:e.paid_on,item:e}));
-  const plans=state.plans.filter(p=>(f.overdue?isPastUnpaidPlan(p):(f.inactive||!p.archived))&&categoryMatches(p,category)&&(!f.month||p.due_month?.startsWith(f.month))&&(!search||[p.title,p.note,p.category].join(' ').toLocaleLowerCase('ru').includes(search))).map(p=>({kind:'plan',date:p.due_month?.slice(0,10)||'9999-12-31',item:p}));
+  const expenses=f.overdue?[]:state.expenses.filter(e=>f.inactive&&e.deleted&&!e.plan_id&&categoryMatches(e,category)&&(!f.month||e.paid_on.startsWith(f.month))&&(!search||[e.description,e.note,e.category].join(' ').toLocaleLowerCase('ru').includes(search))).map(e=>({kind:'expense',date:e.paid_on,item:e}));
+  const plans=state.plans.filter(p=>(f.overdue?isPastUnpaidPlan(p):(f.inactive||!p.archived))&&categoryMatches(p,category)&&(!f.month||p.due_month?.startsWith(f.month))&&(!search||[p.title,p.note,p.category,...paymentsFor(p).map(e=>e.description+' '+e.note)].join(' ').toLocaleLowerCase('ru').includes(search))).map(p=>({kind:'plan',date:p.due_month?.slice(0,10)||'9999-12-31',item:p}));
   const loanCategoryMatches=(!f.category1||f.category1===LOAN_CATEGORY_ID)&&(!f.category2||f.category2===LOAN_PAYMENT_CATEGORY_ID);
   const loan=!f.overdue&&f.loan&&loanCategoryMatches?state.loan.filter(row=>(!f.month||row.payment_date.startsWith(f.month))&&(!search||`займ взнос платёж ${row.period_index}`.includes(search))).map(row=>({kind:'loan',date:row.payment_date,item:row})):[];
   const rows=[...expenses,...loan,...plans];
@@ -419,15 +422,14 @@ function ledgerMonthTotals(rows) {
   const totals=new Map();
   rows.forEach(row=>{
     const key=ledgerMonthKey(row), total=totals.get(key)||{plan:0n,fact:0n,paid:0n,remaining:0n,unpriced:0};
-    if(row.kind==='expense'&&!row.item.deleted){const amount=cents(row.item.amount);total.plan+=cents(row.item.planned_amount);total.fact+=amount;total.paid+=amount;}
-    else if(row.kind==='loan'){
+    if(row.kind==='loan'){
       const amount=cents(row.item.total), paid=row.item.payment_date<=state.today;
       total.plan+=amount;
       if(paid){total.fact+=amount;total.paid+=amount;}
       else total.remaining+=amount;
     }else if(row.kind==='plan'&&!row.item.archived){
       if(row.item.planned_amount!==null)total.plan+=cents(row.item.planned_amount);
-      if(row.item.paid_amount!==null){total.fact+=cents(row.item.paid_amount);total.paid+=cents(row.item.paid_amount);}
+      total.fact+=cents(row.item.agreed);total.paid+=cents(row.item.paid_amount);
       if(planAmount(row.item)===null)total.unpriced+=1;
       else total.remaining+=cents(row.item.remaining_amount);
     }
@@ -439,13 +441,38 @@ function ledgerMonthHeader(key,total) {
   const unpriced=total.unpriced?`${plural(total.unpriced,'позиция','позиции','позиций')} без оценки`:'';
   return `<tr class="month-divider"><td></td><td><strong>${key?esc(monthLabel(key)):'Без даты'}</strong></td><td colspan="3"></td><td class="num month-total">${rub(total.plan)}</td><td class="num month-total">${rub(total.fact)}</td><td class="num month-total">${rub(total.paid)}</td><td class="num month-total">${rub(total.remaining)}</td><td class="month-status">Итого</td><td colspan="2" class="month-extra">${unpriced}</td></tr>`;
 }
+const expandedPlans = new Set();
+function paymentsFor(plan, includeDeleted=false) {
+  return state.expenses.filter(e=>e.plan_id===plan.id&&(includeDeleted||!e.deleted));
+}
+function paymentList(plan, inEditor=false) {
+  const locked=plan.archived||plan.payment_status==='finalized';
+  const payments=paymentsFor(plan,!inEditor&&state.ledgerFilters.inactive);
+  if(!payments.length)return '<p class="muted">Оплат пока нет</p>';
+  return '<ul class="payment-list">'+payments.map(e=>`<li>
+    <div><small>${dateLabel(e.paid_on)}${e.deleted?' · Удалено':''}</small>
+      <strong>${esc(e.description)}</strong>${e.note?`<small>${esc(e.note)}</small>`:''}</div>
+    <div><b>${rub(e.amount)}</b> ${documentButton('expense',e)}</div>
+    ${locked||inEditor?'':e.deleted?`<button class="text-button" data-action="restore-expense" data-id="${e.id}">Восстановить</button>`:
+      `<div><button class="text-button" data-action="edit-expense" data-id="${e.id}">Изменить</button>
+       <button class="text-button" data-action="move-payment" data-id="${e.id}">Перенести</button></div>`}
+  </li>`).join('')+'</ul>';
+}
+function planHistory(plan) {
+  return `<section class="plan-history"><h3>Оплаты · ${rub(plan.paid_amount)}</h3>${paymentList(plan,true)}</section>`;
+}
+function planActions(item) {
+  if(item.archived)return `<button class="text-button" data-action="restore-plan" data-id="${item.id}">Вернуть</button>`;
+  const payment=item.payment_status==='finalized'
+    ? `<button class="text-button" data-action="reopen-plan" data-id="${item.id}">Открыть снова</button>`
+    : `<button class="text-button" data-action="record-plan-payment" data-id="${item.id}">Внести оплату</button>
+       <button class="text-button" data-action="finalize-plan" data-id="${item.id}">Финализировать</button>`;
+  return payment+`<button class="text-button" data-action="edit-plan" data-id="${item.id}">Изменить</button>`;
+}
 function ledgerRowMarkup(kind,item) {
   const [first]=categoryParts(item.category_id);
   if(kind==='expense'){
-    const review=item.needs_review&&!item.deleted;
-    const status=item.deleted?'<span class="badge gray">Удалена</span>':review?'<span class="badge amber">Разобрать</span>':'<span class="badge paid">Оплачено</span>';
-    const action=item.deleted?`<button class="text-button" data-action="restore-expense" data-id="${item.id}">Восстановить</button>`:review?`<button class="text-button" data-action="resolve-expense-review" data-id="${item.id}">Самостоятельный</button><button class="text-button" data-action="edit-expense" data-id="${item.id}">Изменить</button>`:`<button class="text-button" data-action="edit-expense" data-id="${item.id}">Изменить</button>`;
-    return `<tr class="${item.deleted?'inactive-row':review?'needs-review-row':'paid-row'}" ${review?`draggable="true" data-expense-id="${item.id}" title="Перетащите оплату на нужный план"`:''}><td class="ledger-select-cell"></td><td class="date-cell">${editableValue('expense',item,'paid_on',dateLabel(item.paid_on))}</td><td>${editableValue('expense',item,'category1',first)}</td>${categoryCell('expense',item)}<td>${editableValue('expense',item,'description',item.description,'table-main')}${documentButton('expense',item)}</td><td class="num">${editableValue('expense',item,'planned_amount',rub(item.planned_amount))}</td><td class="num">${editableValue('expense',item,'amount',rub(item.amount))}</td><td class="num bold-num">${editableValue('expense',item,'amount',rub(item.amount))}</td><td class="num">${rub(0n)}</td><td>${status}</td><td>${editableValue('expense',item,'note',item.note||'—','table-note')}</td><td>${action}</td></tr>`;
+    return `<tr class="inactive-row"><td></td><td>${dateLabel(item.paid_on)}</td><td colspan="5">${esc(item.description)} ${documentButton('expense',item)}</td><td>${rub(item.amount)}</td><td></td><td>Удалена</td><td></td><td><button class="text-button" data-action="restore-expense" data-id="${item.id}">Восстановить</button></td></tr>`;
   }
   if(kind==='loan'){
     const paid=item.payment_date<=state.today;
@@ -453,26 +480,27 @@ function ledgerRowMarkup(kind,item) {
   }
   const planCell=item.planned_amount===null?`<td class="num budget-missing-cell">${editableValue('plan',item,'expected','Не заложено','inline-edit-warning')}</td>`:`<td class="num">${editableValue('plan',item,'expected',rub(item.planned_amount))}</td>`;
   const select=item.archived?'':`<input class="ledger-plan-select" type="checkbox" data-plan-id="${item.id}" aria-label="Выбрать план: ${esc(item.title)}" ${state.ledgerSelectedPlanIds.has(item.id)?'checked':''}>`;
-  const closed=['paid','finalized'].includes(item.payment_status);
-  const actions=item.archived?`<button class="text-button" data-action="restore-plan" data-id="${item.id}">Вернуть</button>`:`${cents(item.paid_amount)>0n?`<button class="text-button" data-action="edit-plan-paid-amount" data-id="${item.id}">Изменить факт</button>`:''}${item.payment_status==='finalized'?`<button class="text-button" data-action="reopen-plan" data-id="${item.id}">Открыть снова</button>`:(['paid','finalized'].includes(item.payment_status)?'':`<button class="text-button" data-action="record-plan-payment" data-id="${item.id}">Внести оплату</button><button class="text-button" data-action="finalize-plan" data-id="${item.id}">Финализировать</button>`)}<button class="text-button" data-action="edit-plan" data-id="${item.id}">Изменить</button>`;
-  const acceptsExpense=!item.archived&&!['paid','finalized'].includes(item.payment_status);
-  return `<tr class="${item.archived?'inactive-row':closed?'paid-row':''}${acceptsExpense?' plan-drop-target':''}" ${acceptsExpense?`data-plan-id="${item.id}" title="Перетащите сюда неразобранную оплату"`:''}><td class="ledger-select-cell">${select}</td><td class="date-cell">${editableValue('plan',item,'due_month',monthLabel(item.due_month))}</td><td>${editableValue('plan',item,'category1',first)}</td>${categoryCell('plan',item)}<td>${editableValue('plan',item,'title',item.title,'table-main')}${documentButton('plan',item)}</td>${planCell}<td class="num">${item.paid_amount===null?'—':rub(item.paid_amount)}</td><td class="num bold-num">${item.paid_amount===null?'—':rub(item.paid_amount)}</td><td class="num bold-num">${item.remaining_amount===null?'Не оценено':rub(item.remaining_amount)}</td><td>${planStatus(item)}</td><td>${editableValue('plan',item,'note',item.note||'—','table-note')}</td><td>${actions}</td></tr>`;
+  const closed=['paid','overpaid','finalized'].includes(item.payment_status);
+  const actions=planActions(item);
+  const expanded=expandedPlans.has(item.id);
+  const toggle=`<button class="text-button" data-action="expand-plan" data-id="${item.id}" aria-expanded="${expanded}">${expanded?'▾':'▸'} Оплаты · ${paymentsFor(item,state.ledgerFilters.inactive).length}</button>`;
+  const details=expanded?`<tr class="payment-detail"><td></td><td colspan="11">${paymentList(item)}</td></tr>`:'';
+  return `<tr class="${item.archived?'inactive-row':closed?'paid-row':''}"><td class="ledger-select-cell">${select}</td><td class="date-cell">${editableValue('plan',item,'due_month',monthLabel(item.due_month))}</td><td>${editableValue('plan',item,'category1',first)}</td>${categoryCell('plan',item)}<td>${editableValue('plan',item,'title',item.title,'table-main')}${documentButton('plan',item)}<br>${toggle}</td>${planCell}<td class="num">${editableValue('plan',item,'agreed',item.agreed===null?'—':rub(item.agreed))}</td><td class="num bold-num">${rub(item.paid_amount)}</td><td class="num bold-num">${item.remaining_amount===null?'Не оценено':rub(item.remaining_amount)}</td><td>${planStatus(item)}</td><td>${editableValue('plan',item,'note',item.note||'—','table-note')}</td><td>${actions}</td></tr>${details}`;
 }
 function ledgerSummary(rows) {
   let paid=0n,plan=0n;
   rows.forEach(row=>{
-    if(row.kind==='expense'){plan+=cents(row.item.planned_amount);if(row.item.paid_on<=state.today)paid+=cents(row.item.amount);}
+    if(row.kind==='expense'||row.item.archived)return;
     else if(row.kind==='loan'){plan+=cents(row.item.total);if(row.item.payment_date<=state.today)paid+=cents(row.item.total);}
-    else {plan+=cents(row.item.planned_amount);if(row.item.paid_on&&row.item.paid_on<=state.today)paid+=cents(row.item.paid_amount);}
+    else {plan+=cents(row.item.planned_amount);for(const e of paymentsFor(row.item))if(e.paid_on<=state.today)paid+=cents(e.amount);}
   });
   return {paid,plan};
 }
 function ledgerBalance(rows) {
   let plan=0n, fact=0n, count=0;
   rows.forEach(row=>{
-    if(row.kind==='expense'&&!row.item.deleted){plan+=cents(row.item.planned_amount);fact+=cents(row.item.amount);count+=1;}
-    else if(row.kind==='loan'&&row.item.payment_date<=state.today){const amount=cents(row.item.total);plan+=amount;fact+=amount;count+=1;}
-    else if(row.kind==='plan'&&!row.item.archived&&['paid','finalized'].includes(row.item.payment_status)&&row.item.planned_amount!==null){plan+=cents(row.item.planned_amount);fact+=cents(row.item.paid_amount);count+=1;}
+    if(row.kind==='loan'&&row.item.payment_date<=state.today){const amount=cents(row.item.total);plan+=amount;fact+=amount;count+=1;}
+    else if(row.kind==='plan'&&!row.item.archived&&['paid','overpaid','finalized'].includes(row.item.payment_status)&&row.item.planned_amount!==null){plan+=cents(row.item.planned_amount);fact+=cents(row.item.paid_amount);count+=1;}
   });
   return {plan,fact,difference:plan-fact,count};
 }
@@ -481,16 +509,9 @@ function ledgerBulkControls(rows) {
   if(!plans.length)return '';
   return `<div class="ledger-bulk"><span>${selected?`Выбрано: ${plural(selected,'план','плана','планов')}`:`Выберите планы для переноса срока`}</span><button class="text-button" data-action="select-filtered-plans">Выбрать все ${plans.length}</button>${selected?`<label>Новый месяц <input id="bulk-due-month" type="month" min="2000-01" max="2100-12" value="${esc(state.today.slice(0,7))}"></label><button class="button secondary" data-action="bulk-move-plans">Перенести срок</button><button class="text-button" data-action="clear-selected-plans">Снять выбор</button>`:''}</div>`;
 }
-function reviewDropTargets() {
-  const pending=state.expenses.filter(item=>item.needs_review&&!item.deleted);
-  if(!pending.length)return '';
-  const plans=state.plans.filter(item=>!item.archived&&!['paid','finalized'].includes(item.payment_status));
-  if(!plans.length)return '<p class="notice">Неразобранные оплаты есть, но нет открытого плана, куда их можно зачесть.</p>';
-  return `<details class="review-drop-targets"><summary>Планы для перетаскивания (${plans.length})</summary><div>${plans.map(plan=>`<button type="button" class="plan-drop-target" data-plan-id="${plan.id}" title="Перетащите сюда неразобранную оплату">${esc(plan.title)} · ${rub(plan.remaining_amount)}</button>`).join('')}</div></details>`;
-}
 function recordPlanPayment(item) {
   if(!item)throw new Error('План не найден. Обновите данные.');
-  if(['paid','finalized'].includes(item.payment_status))throw new Error('Этот план уже закрыт.');
+  if(item.payment_status==='finalized')throw new Error('Этот план уже закрыт.');
   openEditor('plan-payment',item);
 }
 async function finalizePlan(id) {
@@ -544,10 +565,10 @@ function renderLedger() {
   const balanceValue=balance.difference<0n?rub(-balance.difference):rub(balance.difference);
   $('#view-ledger').innerHTML=`<article class="card"><div class="toolbar"><label class="screen-reader" for="ledger-search">Поиск</label><input id="ledger-search" type="search" placeholder="Найти оплату или план" value="${esc(f.search)}" maxlength="200"><label class="screen-reader" for="ledger-category1">Категория 1</label><select id="ledger-category1" aria-label="Категория 1"><option value="">Все категории 1</option>${roots.map(category=>`<option value="${esc(category.id)}" ${category.id===f.category1?'selected':''}>${esc(category.name)}</option>`).join('')}<option value="${LOAN_CATEGORY_ID}" ${f.category1===LOAN_CATEGORY_ID?'selected':''}>Заём</option></select><label class="screen-reader" for="ledger-category2">Категория 2</label><select id="ledger-category2" aria-label="Категория 2" ${f.category1?'':'disabled'}><option value="">Все категории 2</option>${children.map(category=>`<option value="${esc(category.id)}" ${category.id===f.category2?'selected':''}>${esc(category.name)}</option>`).join('')}</select><label class="filter-label"><input type="checkbox" id="ledger-loan" ${f.loan?'checked':''}>＋ заём</label><label class="filter-label" title="Открытые планы с месяцем раньше текущего"><input type="checkbox" id="ledger-overdue" ${f.overdue?'checked':''}>Неоплаченные из прошлого · ${rub(pastUnpaid.amount)}${pastUnpaid.unpriced?` + ${pastUnpaid.unpriced} без оценки`:''}</label><label class="screen-reader" for="ledger-month">Месяц</label><input id="ledger-month" type="month" value="${f.month}"><label class="filter-label"><input type="checkbox" id="ledger-inactive" ${f.inactive?'checked':''}>Показать удалённые и архивные</label></div>
   ${ledgerBulkControls(rows)}
-  ${reviewDropTargets()}
+
   <div class="ledger-summary"><div><span>Итоги отображённых строк</span><small>${f.overdue?'Только неоплаченные планы из прошлых месяцев':f.loan?'С учётом взносов по займу':'Без взносов по займу'}</small></div><div><span>Оплачено до сегодня</span><strong>${rub(summary.paid)}</strong></div><div><span>План</span><strong>${rub(summary.plan)}</strong></div><div><span>${balanceLabel}</span><strong class="${balance.difference<0n?'ledger-overrun':''}">${balance.count?balanceValue:'—'}</strong><small>${balance.count?`План ${rub(balance.plan)} − факт ${rub(balance.fact)} · ${plural(balance.count,'завершённая позиция','завершённые позиции','завершённых позиций')}`:'Нет завершённых позиций'}</small></div></div>
-  ${visible.length?`<div class="table-scroll"><table class="ledger-table"><thead><tr><th><span class="screen-reader">Выбрать план</span></th><th>Дата</th><th>Категория 1</th><th>Категория 2</th><th>Описание</th><th class="num">План</th><th class="num">Факт, цена</th><th class="num">Оплачено</th><th class="num">Осталось</th><th>Состояние</th><th>Примечание</th><th></th></tr></thead><tbody>${body}</tbody></table></div>`:empty('Записи не найдены','Измените фильтры или добавьте первую оплату.','new-expense','Записать оплату')}
-  ${pagination('ledger',rows.length,state.ledgerPage,'оплачено до сегодня '+rub(summary.paid)+' · план '+rub(summary.plan),pages.length)}<p class="small-summary">Все строки отсортированы по возрастанию даты. Страница заканчивается только между месяцами, поэтому число строк на странице может отличаться. В заголовке каждого месяца показаны суммы оплат и остатка открытых планов. Оплата выбранного плана обновляет его строку.</p></article>`;
+  ${visible.length?`<div class="table-scroll"><table class="ledger-table"><thead><tr><th><span class="screen-reader">Выбрать план</span></th><th>Дата</th><th>Категория 1</th><th>Категория 2</th><th>Описание</th><th class="num">План</th><th class="num">Согласовано</th><th class="num">Оплачено</th><th class="num">Осталось</th><th>Состояние</th><th>Примечание</th><th></th></tr></thead><tbody>${body}</tbody></table></div>`:empty('Записи не найдены','Измените фильтры или добавьте первую оплату.','new-expense','Записать оплату')}
+  ${pagination('ledger',rows.length,state.ledgerPage,'оплачено до сегодня '+rub(summary.paid)+' · план '+rub(summary.plan),pages.length)}<p class="small-summary">Все строки отсортированы по возрастанию даты. Страница заканчивается только между месяцами, поэтому число строк на странице может отличаться. Итоги сгруппированы по месяцу плана. Факт по датам платежей доступен в обзоре. Нажмите «Оплаты», чтобы увидеть историю.</p></article>`;
 }
 function rateBadge(row) {
   const labels={actual:'Факт ЦБ',forecast:'Прогноз',manual:'Вручную',imported:'Из Excel',missing:'Нет ставки'};
@@ -563,31 +584,6 @@ function renderLoan() {
   $('#view-loan').innerHTML=`<div class="metrics loan-metrics"><article class="metric featured"><p class="metric-label">Исходная сумма займа</p><p class="metric-value">${rub(rows[0].start_balance)}</p><p class="metric-foot">${rows.length} период · ${monthLabel(rows[0].usage_month)}–${monthLabel(rows.at(-1).usage_month)}</p></article><article class="metric"><p class="metric-label">Уже уплачено</p><p class="metric-value">${rub(paidTotal)}</p><p class="metric-foot">${plural(paidRows.length,'взнос','взноса','взносов')} по прошедшим датам · итог N</p></article><article class="metric"><p class="metric-label">Осталось по графику</p><p class="metric-value">${rub(remainingTotal)}</p><p class="metric-foot">${plural(futureRows.length,'будущий взнос','будущих взноса','будущих взносов')} · итог N</p></article><article class="metric"><p class="metric-label">Платежи по графику</p><p class="metric-value">${rub(totalPayments)}</p><p class="metric-foot">Без налога на материальную выгоду</p></article><article class="metric"><p class="metric-label">Налог на матвыгоду</p><p class="metric-value">${rub(totalTax)}</p><p class="metric-foot">Расчёт по ставкам в таблице</p></article><article class="metric"><p class="metric-label">Актуальная ставка</p><p class="metric-value">${latest?Number(latest.key_rate).toLocaleString('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:4})+' %':'—'}</p><p class="metric-foot">${needsRefresh?'Данные из Excel · обновите ставки ЦБ':forecast?forecast+' будущих периодов с прогнозом':'Все доступные ставки фактические'}</p></article></div>
   <div class="notice"><span>Для прошедших дат берётся ставка Банка России на дату платежа. Для будущих — последняя известная ставка как прогноз. <a href="https://www.cbr.ru/hd_base/KeyRate/" target="_blank" rel="noreferrer">Источник</a></span><button class="text-button" data-action="refresh-loan-rates">Обновить ставки ЦБ</button></div>
   <article class="card"><div class="table-scroll loan-scroll"><table class="loan-table"><thead><tr><th>A · Месяц займа</th><th class="num">B · Дней в году</th><th class="num">C · Дней в месяце</th><th class="num">D · №</th><th>E · Дата платежа</th><th class="num">F · Ставка ЦБ</th><th class="num">G · Остаток на начало</th><th class="num">H · Проценты</th><th class="num">I · Основной долг</th><th class="num">J · Всего платёж</th><th class="num">K · Остаток на конец</th><th class="num">L · Матвыгода</th><th class="num">M · Налог</th><th class="num">N · Итого</th></tr></thead><tbody>${rows.map(r=>`<tr><td>${monthLabel(r.usage_month)}</td><td class="num">${r.days_in_year}</td><td class="num">${r.days_in_month}</td><td class="num">${r.period_index}</td><td class="date-cell">${dateLabel(r.payment_date)}</td><td class="num"><strong>${r.key_rate===null?'—':Number(r.key_rate).toLocaleString('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:4})+' %'}</strong><span class="table-note">${rateBadge(r)}${r.rate_effective_on?' · '+dateLabel(r.rate_effective_on):''}</span></td><td class="num">${rub(r.start_balance)}</td><td class="num">${rub(r.interest)}</td><td class="num">${rub(r.principal)}</td><td class="num bold-num">${rub(r.payment)}</td><td class="num">${rub(r.end_balance)}</td><td class="num">${r.material_benefit===null?'—':rub(r.material_benefit)}</td><td class="num">${r.material_tax===null?'—':rub(r.material_tax)}</td><td class="num bold-num">${rub(r.total)}</td></tr>`).join('')}</tbody></table></div><p class="small-summary">Формулы как в Excel: L = K × ((2/3 × F − 3%) / B × C), M = 35% × L, N = J + M. Итог N входит в общий анализ расходов по дате платежа.</p></article>`;
-}
-function expenseRows() {
-  const f = state.expenseFilters, search = f.search.toLocaleLowerCase('ru');
-  return state.expenses.filter(e => e.deleted === f.deleted && categoryMatches(e,f.category) && (!f.month || e.paid_on.startsWith(f.month)) && (!search || [e.description,e.note,e.category].join(' ').toLocaleLowerCase('ru').includes(search)));
-}
-function renderExpenses() {
-  const f = state.expenseFilters, rows = expenseRows();
-  state.expensePage = Math.min(state.expensePage, Math.max(0,Math.ceil(rows.length/PAGE_SIZE)-1));
-  const visible = rows.slice(state.expensePage*PAGE_SIZE,(state.expensePage+1)*PAGE_SIZE);
-  $('#view-expenses').innerHTML = `<article class="card"><div class="toolbar"><label class="screen-reader" for="expense-search">Поиск оплат</label><input id="expense-search" type="search" placeholder="Найти оплату, покупку или примечание" value="${esc(f.search)}" maxlength="200"><label class="screen-reader" for="expense-category">Категория оплат</label><select id="expense-category"><option value="">Все категории</option>${categoryOptions(f.category)}</select><label class="screen-reader" for="expense-month">Месяц оплат</label><input id="expense-month" type="month" value="${f.month}" aria-label="Месяц оплат"><label class="filter-label"><input type="checkbox" id="expense-deleted" ${f.deleted?'checked':''}>Удалённые</label></div>
-    ${visible.length ? `<div class="table-scroll"><table><thead><tr><th>Дата</th><th>Описание</th><th>Категория</th><th class="num">Сумма оплаты</th><th><span class="screen-reader">Действия</span></th></tr></thead><tbody>${visible.map(e => `<tr><td class="date-cell">${editableValue('expense',e,'paid_on',dateLabel(e.paid_on))}</td><td>${editableValue('expense',e,'description',e.description,'table-main')}${e.note ? editableValue('expense',e,'note',e.note,'table-note'):''}</td><td>${editableValue('expense',e,'category1',e.category,'badge')}</td><td class="num bold-num">${editableValue('expense',e,'amount',rub(e.amount))}</td><td><div class="row-actions">${e.deleted ? `<button class="text-button" data-action="restore-expense" data-id="${e.id}">Восстановить</button>` : `<button class="text-button" data-action="edit-expense" data-id="${e.id}">Изменить</button>`}</div></td></tr>`).join('')}</tbody></table></div>` : empty(f.deleted?'Нет удалённых оплат':'Оплаты не найдены',f.search||f.month||f.category?'Попробуйте изменить условия поиска.':'Добавьте фактический платёж.',f.deleted?'':'new-expense','Записать оплату')}
-    ${pagination('expense',rows.length,state.expensePage,'сумма ' + rub(rows.reduce((s,e)=>s+cents(e.amount),0n)))}</article>`;
-}
-function planRows() {
-  const f=state.planFilters, search=f.search.toLocaleLowerCase('ru');
-  return state.plans.filter(p => p.archived===f.archived && categoryMatches(p,f.category) && (!f.month||p.due_month?.startsWith(f.month)) && (!search||[p.title,p.note,p.category].join(' ').toLocaleLowerCase('ru').includes(search)) && (!f.status || (f.status==='undated'&&!p.due_month) || (f.status==='unpriced'&&planAmount(p)===null) || (f.status==='priced'&&planAmount(p)!==null) || (f.status==='overdue'&&p.due_month?.slice(0,7)<state.today.slice(0,7))));
-}
-function renderPlans() {
-  const f=state.planFilters, rows=planRows();
-  state.planPage=Math.min(state.planPage,Math.max(0,Math.ceil(rows.length/PAGE_SIZE)-1));
-  const visible=rows.slice(state.planPage*PAGE_SIZE,(state.planPage+1)*PAGE_SIZE);
-  const statuses=[['','Все состояния'],['priced','С оценкой'],['undated','Без месяца'],['unpriced','Без оценки'],['overdue','Месяц прошёл']];
-  $('#view-plans').innerHTML=`<article class="card"><div class="toolbar"><label class="screen-reader" for="plan-search">Поиск планов</label><input id="plan-search" type="search" placeholder="Найти покупку или этап ремонта" value="${esc(f.search)}" maxlength="200"><label class="screen-reader" for="plan-category">Категория планов</label><select id="plan-category"><option value="">Все категории</option>${categoryOptions(f.category)}</select><label class="screen-reader" for="plan-status">Состояние планов</label><select id="plan-status">${statuses.map(([v,l])=>`<option value="${v}" ${f.status===v?'selected':''}>${l}</option>`).join('')}</select><label class="screen-reader" for="plan-month">Месяц планов</label><input id="plan-month" type="month" value="${f.month}" aria-label="Месяц планов"><label class="filter-label"><input type="checkbox" id="plan-archived" ${f.archived?'checked':''}>Архив</label></div>
-  ${visible.length ? `<div class="table-scroll"><table><thead><tr><th>Покупка / категория</th><th>Месяц расхода</th><th class="num">План</th><th class="num">Оплачено</th><th class="num">Осталось</th><th>Состояние</th><th><span class="screen-reader">Действия</span></th></tr></thead><tbody>${visible.map(p=>`<tr><td>${editableValue('plan',p,'title',p.title,'table-main')}${editableValue('plan',p,'category1',p.category,'table-note')}</td><td class="date-cell">${editableValue('plan',p,'due_month',monthLabel(p.due_month))}</td><td class="num">${editableValue('plan',p,'expected',p.planned_amount===null?'—':rub(p.planned_amount))}</td><td class="num">${rub(p.paid_amount)}</td><td class="num bold-num">${p.remaining_amount===null?'Не оценено':rub(p.remaining_amount)}</td><td>${planStatus(p)}</td><td><div class="row-actions">${p.archived?'':`${cents(p.paid_amount)>0n?`<button class="text-button" data-action="edit-plan-paid-amount" data-id="${p.id}">Изменить факт</button>`:''}${p.payment_status==='finalized'?`<button class="text-button" data-action="reopen-plan" data-id="${p.id}">Открыть снова</button>`:p.payment_status==='paid'?'':`<button class="text-button" data-action="record-plan-payment" data-id="${p.id}">Внести сумму</button><button class="text-button" data-action="finalize-plan" data-id="${p.id}">Финализировать</button>`}`}<button class="text-button" data-action="${p.archived?'restore-plan':'edit-plan'}" data-id="${p.id}">${p.archived?'Вернуть':'Изменить'}</button></div></td></tr>`).join('')}</tbody></table></div>` : empty('Планы не найдены',f.search||f.category||f.status||f.month?'Попробуйте изменить условия поиска.':'Начните с покупки или этапа ремонта. Сумму и месяц можно уточнить позже.',f.archived?'':'new-plan','Добавить план')}
-  ${pagination('plan',rows.length,state.planPage,'известный план ' + rub(rows.reduce((s,p)=>s+cents(planAmount(p)),0n)))}<p class="small-summary">Оплата выбранного плана обновляет его строку. Самостоятельные расходы остаются отдельными строками.</p></article>`;
 }
 function renderCategories() {
   const roots=state.categories.filter(c=>!c.parent_id);
@@ -917,16 +913,15 @@ async function deleteDocument(identifier) {
 function openEditor(kind, item=null, focusField='') {
   if (!state.ready) return;
   editing={kind,item,initial:''};
-  const title=kind==='expense'?(item?'Оплата':'Новая оплата'):kind==='plan'?(item?'Покупка / этап':'Новый план'):kind==='plan-payment'?'Оплата по плану':kind==='plan-paid-amount'?'Фактическая оплата':(item?.id?'Категория':'Новая категория');
+  const title=kind==='expense'?(item?'Оплата':'Новая оплата'):kind==='plan'?(item?'Покупка / этап':'Новый план'):kind==='plan-payment'?'Оплата по плану':(item?.id?'Категория':'Новая категория');
   $('#editor-title').textContent=title;
-  $('#editor-eyebrow').textContent=kind==='expense'?'ФАКТИЧЕСКИЙ РАСХОД':kind==='plan'?'ПЛАНИРОВАНИЕ':kind==='plan-payment'||kind==='plan-paid-amount'?'ОПЛАТА ПО ПЛАНУ':'СПРАВОЧНИК';
+  $('#editor-eyebrow').textContent=kind==='expense'?'ФАКТИЧЕСКИЙ РАСХОД':kind==='plan'?'ПЛАНИРОВАНИЕ':kind==='plan-payment'?'ОПЛАТА ПО ПЛАНУ':'СПРАВОЧНИК';
   let fields='';
   if (kind==='expense') {
     const v=item||{amount:'',planned_amount:'',paid_on:state.today,description:'',category_id:'',note:''};
-    fields=field('planned_amount','Плановая сумма, ₽',`<input id="planned_amount" name="planned_amount" inputmode="decimal" placeholder="По умолчанию равна оплате" value="${esc(v.planned_amount)}">`,'Сколько планировали потратить на эту позицию.')+
-      field('amount','Оплачено, ₽',`<input id="amount" name="amount" inputmode="decimal" required placeholder="Например, 25 000" value="${esc(v.amount)}">`,'Сколько фактически перечислили.')+
+    fields=field('amount','Оплачено, ₽',`<input id="amount" name="amount" inputmode="decimal" required placeholder="Например, 25 000" value="${esc(v.amount)}">`,'Сколько фактически перечислили.')+
       field('paid_on','Точная дата оплаты',`<input id="paid_on" name="paid_on" type="date" required min="2000-01-01" max="2100-12-31" value="${v.paid_on}">`,'Укажите день, когда была перечислена эта часть оплаты.')+
-      field('description','Описание расхода',`<input id="description" name="description" required maxlength="500" placeholder="Например, аванс за межкомнатные двери" value="${esc(v.description)}">`,'',true)+categoryFields(v.category_id)+
+      field('description','Описание расхода',`<input id="description" name="description" required maxlength="500" placeholder="Например, аванс за межкомнатные двери" value="${esc(v.description)}">`,'',true)+(v.plan_id?field('linked_plan','План',`<input id="linked_plan" disabled value="${esc(state.plans.find(p=>p.id===v.plan_id)?.title)}">`,'',true):categoryFields(v.category_id))+
       field('note','Примечание',`<textarea id="note" name="note" maxlength="4000" placeholder="Магазин, подрядчик или детали платежа">${esc(v.note)}</textarea>`,'',true);
   } else if (kind==='plan') {
     const v=item||{title:'',expected:null,agreed:null,due_month:null,category_id:'',note:''};
@@ -938,12 +933,10 @@ function openEditor(kind, item=null, focusField='') {
   } else if (kind==='plan-payment') {
     fields=field('plan_title','План',`<input id="plan_title" value="${esc(item.title)}" disabled>`,'',true)+
       field('amount','Новая оплата, ₽',`<input id="amount" name="amount" inputmode="decimal" required placeholder="Например, 25 000">`,'Сумма будет добавлена к уже оплаченному: '+rub(item.paid_amount)+'.')+
-      field('paid_on','Дата оплаты',`<input id="paid_on" name="paid_on" type="date" required min="2000-01-01" max="2100-12-31" value="${state.today}">`,'Сохраняется как последняя дата оплаты.')+
+      field('paid_on','Дата оплаты',`<input id="paid_on" name="paid_on" type="date" required min="2000-01-01" max="2100-12-31" value="${state.today}">`,'В отчёте будет учтена в месяце платежа.')+
+      field('description','Описание платежа',`<input id="description" name="description" maxlength="500" placeholder="${esc(item.title)}">`,'',true)+
+      field('note','Примечание','<textarea id="note" name="note" maxlength="4000"></textarea>','',true)+
       field('finalize','',`<label class="filter-label"><input id="finalize" type="checkbox"> Больше оплат не будет — финализировать</label>`,'После финализации остаток не попадёт в прогноз.',true);
-  } else if (kind==='plan-paid-amount') {
-    fields=field('plan_title','План',`<input id="plan_title" value="${esc(item.title)}" disabled>`,'',true)+
-      field('paid_amount','Оплачено всего, ₽',`<input id="paid_amount" name="paid_amount" inputmode="decimal" required value="${esc(item.paid_amount)}">`,'Укажите точную общую сумму. Ноль отменит все внесённые оплаты.')+
-      field('paid_on','Дата последней оплаты',`<input id="paid_on" name="paid_on" type="date" min="2000-01-01" max="2100-12-31" value="${item.paid_on||''}">`,'Для ненулевой суммы обязательна; при нуле будет очищена.');
   } else {
     const parentId=item?.parent_id||'';
     const parent=state.categories.find(c=>c.id===parentId);
@@ -953,14 +946,9 @@ function openEditor(kind, item=null, focusField='') {
   const documentSection=item?.id&&(kind==='expense'||kind==='plan')?'<section id="documents" class="documents"><p class="muted">Загружаю документы…</p></section>':'';
   const categoryRemoval=kind==='category'&&item?`<div class="category-danger"><h3>Удаление и замена</h3>${item.child_count?'<p>У этой группы есть подкатегории. Сначала удалите или замените их.</p>':item.expense_count||item.plan_count?`<p>Категория используется: ${plural(item.expense_count,'оплата','оплаты','оплат')} и ${plural(item.plan_count,'план','плана','планов')}. Выберите, куда их перенести.</p><select id="replacement_category"><option value="">Выберите категорию для замены</option>${state.categories.filter(c=>c.id!==item.id&&!c.child_count).map(c=>`<option value="${c.id}">${esc(c.path)}</option>`).join('')}</select><button type="button" class="button danger" data-action="remove-category" data-id="${item.id}">Заменить везде и удалить</button>`:'<p>Категория нигде не используется.</p><button type="button" class="button danger" data-action="remove-category" data-id="'+item.id+'">Удалить категорию</button>'}</div>`:'';
   $('#editor-content').innerHTML=`<form id="record-form" class="editor-form"><div id="form-error" class="form-error hidden" role="alert"></div><div class="form-grid">${fields}</div>
-    ${categoryRemoval}${documentSection}
-    <div class="form-actions">${item?.id&&kind!=='category'&&kind!=='plan-payment'&&kind!=='plan-paid-amount'?`<button type="button" class="text-button danger-text delete-button" data-action="${kind==='expense'?(item.deleted?'restore-expense':'delete-expense'):'delete-plan'}" data-id="${item.id}">${kind==='expense'?(item.deleted?'Восстановить':'Удалить'):'Удалить'}</button>`:''}<button type="button" class="button secondary" data-action="close-dialog">${readOnly?'Закрыть':'Отмена'}</button>${readOnly?'':'<button type="submit" class="button primary" id="save-record">Сохранить</button>'}</div></form>`;
+    ${categoryRemoval}${kind==='plan'&&item?.id?planHistory(item):''}${documentSection}
+    <div class="form-actions">${kind==='plan'&&item?.id&&!item.archived?`<button type="button" class="text-button" data-action="archive-plan" data-id="${item.id}">В архив</button>`:''}${item?.id&&kind!=='category'&&kind!=='plan-payment'?`<button type="button" class="text-button danger-text delete-button" data-action="${kind==='expense'?(item.deleted?'restore-expense':'delete-expense'):'delete-plan'}" data-id="${item.id}">${kind==='expense'?(item.deleted?'Восстановить':'Удалить'):'Удалить'}</button>`:''}<button type="button" class="button secondary" data-action="close-dialog">${readOnly?'Закрыть':'Отмена'}</button>${readOnly?'':'<button type="submit" class="button primary" id="save-record">Сохранить</button>'}</div></form>`;
   if (readOnly) $('#record-form').querySelectorAll('input,textarea,select,.category-create-toggle,.inline-category button').forEach(el=>el.disabled=true);
-  if(kind==='expense'&&!item){
-    const planned=$('#planned_amount'),amount=$('#amount');let plannedTouched=false;
-    planned.addEventListener('input',()=>{plannedTouched=true;});
-    amount.addEventListener('input',()=>{if(!plannedTouched)planned.value=amount.value;});
-  }
   editing.initial=formSnapshot();
   $('#editor').showModal();
   if(documentSection) loadDocumentPanel(kind,item.id);
@@ -1000,16 +988,13 @@ async function saveForm(event) {
       if(current.item?.id){path='/v1/categories/'+current.item.id;method='PUT';}
       else{data.parent_id=$('#parent_id')?.value||current.item?.parent_id||null;path='/v1/categories';method='POST';}
     } else if (current.kind==='plan-payment') {
-      data={amount:moneyInput($('#amount').value,true),paid_on:$('#paid_on').value,version:current.item.version,finalize:$('#finalize').checked};
+      data={amount:moneyInput($('#amount').value,true),paid_on:$('#paid_on').value,version:current.item.version,finalize:$('#finalize').checked,description:$('#description').value.trim()||null,note:$('#note').value.trim()};
       path='/v1/plans/'+current.item.id+'/payment';method='POST';
-    } else if (current.kind==='plan-paid-amount') {
-      data={paid_amount:moneyInput($('#paid_amount').value),paid_on:$('#paid_on').value||null,version:current.item.version};
-      path='/v1/plans/'+current.item.id+'/paid-amount';method='POST';
     } else {
-      const category=$('#category2').value||$('#category1').value;
+      const category=current.item?.plan_id?current.item.category_id:($('#category2').value||$('#category1').value);
       if (!category) throw new Error('Выберите категорию расхода.');
       data=current.kind==='expense'?{
-        amount:moneyInput($('#amount').value,true),planned_amount:moneyInput($('#planned_amount').value)||moneyInput($('#amount').value,true),paid_on:$('#paid_on').value,
+        amount:moneyInput($('#amount').value,true),paid_on:$('#paid_on').value,
         description:$('#description').value.trim(),note:$('#note').value.trim(),
         category_id:category,
       }:{
@@ -1019,9 +1004,14 @@ async function saveForm(event) {
       path='/v1/'+(current.kind==='expense'?'expenses':'plans')+(current.item?.id?'/'+current.item.id:'');
       if (current.item?.id) data.version=current.item.version;
     }
-    await mutation(path,method,data);
+    if(current.fromPayment){
+      path='/v1/expenses/'+current.fromPayment.id+'/new-plan';
+      data={plan:data,version:current.fromPayment.version};
+    }
+    const result=await mutation(path,method,data);
+    if(current.fromPayment||current.kind==='plan-payment')expandedPlans.add(result.id);
     await closeEditor(true);
-    notify(current.kind==='expense'||current.kind==='plan-payment'||current.kind==='plan-paid-amount'?'Оплата сохранена':current.kind==='plan'?'План сохранён':current.item?'Категория переименована':'Категория добавлена');
+    notify(current.kind==='expense'||current.kind==='plan-payment'?'Оплата сохранена':current.kind==='plan'?'План сохранён':current.item?'Категория переименована':'Категория добавлена');
     try { await loadData(); } catch(error) { showError(new Error('Запись сохранена, но данные не удалось обновить. Перезагрузите страницу. '+error.message)); }
   } catch(error) {showFormError(error);}
   finally {button.disabled=false;button.textContent='Сохранить';}
@@ -1042,7 +1032,7 @@ async function toggleRecord(action,id) {
 async function deletePlan(id) {
   const item=state.plans.find(plan=>plan.id===id);
   if(!item)throw new Error('План не найден. Обновите данные.');
-  if(!await confirmAction('Удалить план?','План будет удалён без возможности восстановления. Фактические оплаты не изменятся.','Удалить'))return;
+  if(!await confirmAction('Удалить план?','Удалить можно только план без оплат и документов. Восстановить его не получится.','Удалить'))return;
   try{
     await mutation(`/v1/plans/${id}`,'DELETE',{version:item.version});
     if($('#editor').open)await closeEditor(true);
@@ -1050,21 +1040,93 @@ async function deletePlan(id) {
     await loadData();
   }catch(error){if($('#editor').open)showFormError(error);else showError(error);}
 }
-async function resolveExpenseReview(id) {
-  const item=state.expenses.find(expense=>expense.id===id);
-  if(!item)throw new Error('Оплата не найдена. Обновите список.');
-  await mutation(`/v1/expenses/${id}/resolve-review`,'POST',{version:item.version});
-  notify('Оплата оставлена самостоятельным расходом');
-  await loadData();
+const assignment=$('#assignment');
+let activePayment=null;
+let documentInboxPending=true;
+function pendingPayments(){
+  return state.expenses.filter(e=>!e.deleted&&!e.plan_id);
 }
-async function applyExpenseToPlan(expenseId,planId) {
-  const expense=state.expenses.find(item=>item.id===expenseId);
-  const plan=state.plans.find(item=>item.id===planId);
-  if(!expense||!plan)throw new Error('Запись уже изменилась. Обновите список.');
-  if(!await confirmAction('Зачесть оплату в план?',`Оплата «${expense.description}» на ${rub(expense.amount)} будет удалена из самостоятельных расходов. Сумма добавится к плану «${plan.title}», а примечание — к его примечанию.`,'Зачесть'))return;
-  await mutation(`/v1/expenses/${expense.id}/apply-to-plan`,'POST',{plan_id:plan.id,expense_version:expense.version,plan_version:plan.version});
-  notify('Оплата зачтена в план');
+function choiceMarkup(plan){
+  return `<button type="button" class="assignment-choice" data-action="choose-plan" data-id="${plan.id}">
+    <span><strong>${esc(plan.title)}</strong><small>${esc(plan.category)} · ${monthLabel(plan.due_month)}</small></span>
+    <span>${plan.remaining_amount===null?'Без оценки':'Осталось '+rub(plan.remaining_amount)}</span></button>`;
+}
+function matchingTargets(search){
+  const words=normalizedText(search).split(' ').filter(Boolean);
+  return state.plans.filter(p=>!p.archived&&p.payment_status!=='finalized'&&p.id!==activePayment?.plan_id
+    &&words.every(word=>normalizedText([p.title,p.category,p.note].join(' ')).includes(word)));
+}
+function filterTargets(search){
+  const targets=matchingTargets(search);
+  $('#assignment-targets').innerHTML=targets.map(choiceMarkup).join('')||'<p class="muted">Нет подходящих планов</p>';
+}
+async function showAssignment(expense){
+  activePayment=expense;
+  const moving=!!expense.plan_id;
+  assignment.innerHTML=`<div class="dialog-head"><div>
+    <p class="eyebrow">${moving?'Смена плана':'Осталось распределить · '+pendingPayments().length}</p>
+    <h2 id="assignment-title">${moving?'Перенести оплату':'Выберите план для оплаты'}</h2></div>
+    ${moving?'<button class="icon-button" data-action="cancel-move" aria-label="Отмена">×</button>':'<button class="text-button" data-action="logout">Выйти</button>'}</div>
+    <section class="assignment-body">
+      <div class="payment-preview"><small>${dateLabel(expense.paid_on)} · ${esc(expense.category)}</small>
+        <h3>${esc(expense.description)} ${documentButton('expense',expense)}</h3>
+        <strong>${rub(expense.amount)}</strong> ${expense.note?`<p>${esc(expense.note)}</p>`:''}</div>
+      <p role="alert" id="assignment-error" class="danger-text"></p>
+      <div id="recommended-plans"></div>
+      <details id="all-targets"><summary>Выбрать другой план</summary>
+        <input type="search" id="assignment-search" placeholder="Найти по названию или категории" aria-label="Поиск плана">
+        <div id="assignment-targets"></div></details>
+      <button class="button primary" data-action="create-for-payment">Создать план на ${rub(expense.planned_amount)}</button>
+      <button class="text-button" data-action="custom-plan">Уточнить параметры нового плана</button>
+      ${moving?'':`<div class="assignment-footer"><button class="text-button" data-action="edit-expense" data-id="${expense.id}">Изменить расход</button>
+        <button class="text-button danger-text" data-action="delete-expense" data-id="${expense.id}">Удалить ошибочный расход</button></div>`}
+    </section>`;
+  assignment.setAttribute('closedby',moving?'closerequest':'none');
+  if(!assignment.open)assignment.showModal();
+  assignment.scrollTop=0;
+  filterTargets('');
+  try{
+    const options=await request('/v1/expenses/'+expense.id+'/suggestions');
+    if(activePayment!==expense)return;
+    $('#recommended-plans').innerHTML=options.length?'<h3>Подходящие планы</h3>'+options.map(choiceMarkup).join(''):'';
+    if(!options.length)$('#all-targets').open=true;
+  }catch(error){if(activePayment===expense)$('#all-targets').open=true;}
+}
+async function syncAssignments(){
+  const pending=pendingPayments();
+  if(pending.length){
+    await showAssignment(pending[0]);
+    return;
+  }
+  activePayment=null;
+  assignment.close();
+  if(documentInboxPending){
+    documentInboxPending=false;
+    await openDocumentInbox();
+  }
+}
+assignment.addEventListener('close',()=>{
+  if(pendingPayments().length&&!assignment.open)assignment.showModal();
+});
+assignment.addEventListener('cancel',event=>{
+  if(pendingPayments().length)event.preventDefault();
+  else activePayment=null;
+});
+async function assignPayment(planId){
+  const e=activePayment;
+  if(!e)return;
+  if(planId){
+    const plan=state.plans.find(p=>p.id===planId);
+    if(!plan)return;
+    if(!await confirmAction('Зачесть оплату?',`${rub(e.amount)} · ${e.description} → ${plan.title}`,'Зачесть'))return;
+    await mutation('/v1/expenses/'+e.id+'/apply-to-plan','POST',{plan_id:planId,expense_version:e.version,plan_version:plan.version});
+    expandedPlans.add(planId);
+  }else{
+    const created=await mutation('/v1/expenses/'+e.id+'/new-plan','POST',{version:e.version});
+    expandedPlans.add(created.id);
+  }
   await loadData();
+  notify('Оплата распределена');
 }
 async function removeCategory(id) {
   const item=state.categories.find(c=>c.id===id);
@@ -1129,8 +1191,21 @@ async function handleAction(event) {
     else if (action==='record-plan-payment') recordPlanPayment(state.plans.find(p=>p.id===id));
     else if (action==='finalize-plan') await finalizePlan(id);
     else if (action==='reopen-plan') await reopenPlan(id);
-    else if (action==='edit-plan-paid-amount') openEditor('plan-paid-amount',state.plans.find(p=>p.id===id));
-    else if (action==='resolve-expense-review') await resolveExpenseReview(id);
+    else if(action==='expand-plan'){
+      if(expandedPlans.has(id))expandedPlans.delete(id);else expandedPlans.add(id);
+      renderLedger();
+    }
+    else if(action==='move-payment')await showAssignment(state.expenses.find(e=>e.id===id));
+    else if(action==='cancel-move'){assignment.close();activePayment=null;}
+    else if(action==='choose-plan'||action==='create-for-payment'){
+      target.disabled=true;
+      try{await assignPayment(id);}finally{target.disabled=false;}
+    }
+    else if(action==='custom-plan'){
+      const e=activePayment;
+      openEditor('plan',{title:e.description,expected:e.planned_amount,agreed:null,due_month:e.paid_on,category_id:e.category_id,note:''});
+      editing.fromPayment=e;
+    }
     else if (action==='select-filtered-plans') {state.ledgerSelectedPlanIds=new Set(selectablePlanRows(ledgerRows()).map(row=>row.item.id));renderLedger();}
     else if (action==='clear-selected-plans') {state.ledgerSelectedPlanIds.clear();renderLedger();}
     else if (action==='bulk-move-plans') await bulkMovePlans();
@@ -1186,55 +1261,14 @@ function updateFilter(event) {
   const id=event.target.id;
   const ledger=id.match(/^ledger-(search|category1|category2|month|loan|overdue|inactive)$/);
   if(ledger){const key=ledger[1];state.ledgerFilters[key]=event.target.type==='checkbox'?event.target.checked:event.target.value;if(key==='category1')state.ledgerFilters.category2='';state.ledgerSelectedPlanIds.clear();state.ledgerPage=0;const restore=()=>{const selection=event.target.selectionStart,active=document.activeElement===event.target;renderLedger();if(active){const replacement=document.getElementById(id);replacement.focus();if(replacement.type==='search')replacement.setSelectionRange(selection,selection);}};clearTimeout(searchTimer);if(key==='search')searchTimer=setTimeout(restore,220);else restore();return true;}
-  const matches=id.match(/^(expense|plan)-(search|category|month|deleted|archived|status)$/);
-  if (!matches) return false;
-  const [,kind,key]=matches;
-  state[kind+'Filters'][key]=event.target.type==='checkbox'?event.target.checked:event.target.value;
-  state[kind+'Page']=0;
-  const restore=()=>{
-    const selection=event.target.selectionStart;
-    const active=document.activeElement===event.target;
-    (kind==='expense'?renderExpenses:renderPlans)();
-    if(active){const replacement=document.getElementById(id);replacement.focus();if(replacement.type==='search')replacement.setSelectionRange(selection,selection);}
-  };
-  clearTimeout(searchTimer);
-  if(key==='search') searchTimer=setTimeout(restore,220);else restore();
-  return true;
+  return false;
 }
 document.addEventListener('click',handleAction);
-let draggedExpenseId=null;
-document.addEventListener('dragstart',event=>{
-  const row=event.target.closest('[data-expense-id]');
-  if(!row)return;
-  draggedExpenseId=row.dataset.expenseId;
-  event.dataTransfer.effectAllowed='move';
-  event.dataTransfer.setData('text/plain',draggedExpenseId);
-  row.classList.add('dragging-expense');
-});
-document.addEventListener('dragover',event=>{
-  const target=event.target.closest('.plan-drop-target');
-  if(!target||!draggedExpenseId)return;
-  event.preventDefault();
-  event.dataTransfer.dropEffect='move';
-  target.classList.add('drop-over');
-});
-document.addEventListener('dragleave',event=>event.target.closest('.plan-drop-target')?.classList.remove('drop-over'));
-document.addEventListener('dragend',()=>{
-  draggedExpenseId=null;
-  document.querySelectorAll('.dragging-expense,.drop-over').forEach(item=>item.classList.remove('dragging-expense','drop-over'));
-});
-document.addEventListener('drop',async event=>{
-  const target=event.target.closest('.plan-drop-target');
-  const expenseId=draggedExpenseId||event.dataTransfer?.getData('text/plain');
-  if(!target||!expenseId)return;
-  event.preventDefault();
-  target.classList.remove('drop-over');
-  try{await applyExpenseToPlan(expenseId,target.dataset.planId);}catch(error){showError(error);}
-});
 document.addEventListener('pointermove',updateChartTooltip);
 document.addEventListener('scroll',hideChartTooltip,true);
 document.addEventListener('submit',event=>{if(event.target.id==='record-form')saveForm(event);});
 document.addEventListener('input',event=>{
+  if(event.target.id==='assignment-search'){filterTargets(event.target.value);return;}
   if(event.target.id==='document-target-search'){
     documentTargetSearch=event.target.value;
     inboxDocuments.forEach(item=>{
@@ -1300,7 +1334,6 @@ async function start() {
     const existing=await request('/v1/categories');
     if(!existing.length)await request('/v1/categories/seed',{method:'POST'});
     await loadData();
-    await openDocumentInbox();
   } catch(error){$('#loading').classList.add('hidden');showError(error);}
 }
 initSidebar();

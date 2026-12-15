@@ -76,12 +76,12 @@ class PlanPaymentIn(Input):
     paid_on: date
     version: int = Field(ge=1)
     finalize: bool = False
+    description: Text | None = None
+    note: str = Field(default="", max_length=4000)
 
 
-class PlanPaidAmountEdit(Input):
-    paid_amount: Money
-    paid_on: date | None = None
-    version: int = Field(ge=1)
+class ExpenseNewPlanIn(VersionIn):
+    plan: PlanIn | None = None
 
 
 class PlanDueMonthBulkEdit(Input):
