@@ -480,13 +480,13 @@ def plan_view(db: Session, item: Plan, document_count: int | None = None, totals
     if totals is None:
         totals = payment_totals(db, [item.id])
     paid, last, count = totals.get(item.id, (0, None, 0))
-    category = owned(db, Category, 0, item.category_id)
+    category = owned(db, Category, 0, item.category_id) if item.category_id else None
     planned_minor = plan_amount_minor(item)
     return {
         "id": item.id,
         "title": item.title,
         "category_id": item.category_id,
-        "category": category_view(db, category)["path"],
+        "category": category_view(db, category)["path"] if category else "Без категории",
         "expected": money(item.expected_minor),
         "agreed": money(item.agreed_minor),
         "due_month": item.due_month.isoformat() if item.due_month else None,
@@ -549,8 +549,6 @@ def update_expense(db: Session, owner: int, identifier: str, data: ExpenseIn, ve
     validate_expense(db, owner, data)
     if item.plan_id:
         plan = locked_plan(db, owner, item.plan_id)
-        if data.category_id != plan.category_id:
-            raise DomainError("Категория оплаты определяется планом.", 409)
         plan.version += 1
     before = expense_view(db, item)
     for name in ("paid_on", "category_id", "description", "note"):
@@ -581,7 +579,8 @@ def toggle_expense(db: Session, owner: int, identifier: str, version: int, delet
 
 
 def add_plan(db: Session, owner: int, data: PlanIn) -> dict:
-    owned(db, Category, owner, data.category_id)
+    if data.category_id is not None:
+        owned(db, Category, owner, data.category_id)
     item = Plan(
         title=data.title,
         category_id=data.category_id,
@@ -601,14 +600,9 @@ def update_plan(db: Session, owner: int, identifier: str, data: PlanIn, version:
     item = owned(db, Plan, owner, identifier, lock=True)
     if item.version != version:
         raise DomainError("План уже изменён. Откройте его заново.", 409)
-    owned(db, Category, owner, data.category_id)
+    if data.category_id is not None:
+        owned(db, Category, owner, data.category_id)
     before = plan_view(db, item)
-    if item.category_id != data.category_id:
-        db.execute(
-            update(Expense)
-            .where(Expense.plan_id == item.id)
-            .values(category_id=data.category_id, version=Expense.version + 1)
-        )
     item.title, item.category_id, item.note = data.title, data.category_id, data.note
     item.expected_minor, item.agreed_minor = minor(data.expected), minor(data.agreed)
     item.due_month = data.due_month
@@ -642,10 +636,15 @@ def record_plan_payment(
     note="",
     *,
     allow_finalized=False,
+    category_id: str | None = None,
 ):
     item = locked_plan(db, owner, identifier, version, allow_finalized=allow_finalized)
     if amount_minor <= 0:
         raise DomainError("Сумма оплаты должна быть больше нуля.")
+    if category_id is None:
+        category_id = item.category_id
+    if category_id is None:
+        raise DomainError("Выберите категорию оплаты.")
     before = plan_view(db, item)
     expense = add_expense(
         db,
@@ -655,7 +654,7 @@ def record_plan_payment(
             note=note,
             amount=money(amount_minor),
             paid_on=paid_on,
-            category_id=item.category_id,
+            category_id=category_id,
         ),
         plan=item,
     )
@@ -713,7 +712,6 @@ def apply_expense_to_plan(db, owner, expense_id, plan_id, expense_version, plan_
     before = expense_view(db, expense)
     plan = plans[plan_id]
     expense.plan_id = plan.id
-    expense.category_id = plan.category_id
     expense.version += 1
     for target in plans.values():
         target.version += 1
@@ -820,28 +818,54 @@ def _terms(text):
     }
 
 
+def suggest_payment_categories(db, owner, description, plans):
+    """Prefer payment descriptions and category names to the plan's default."""
+    from flat_expense.category_hints import CATEGORY_HINTS
+
+    terms = _terms(description)
+    scores = {}
+    for category in categories(db, owner):
+        path = category["path"]
+        scores[category["id"]] = 3 * len(terms & _terms(category["name"])) + len(
+            terms & _terms(CATEGORY_HINTS.get(path, ""))
+        )
+    for key, text in db.execute(
+        select(Expense.category_id, Expense.description).where(Expense.deleted.is_(False))
+    ):
+        scores[key] = max(scores.get(key, 0), 4 * len(terms & _terms(text)))
+    for plan in plans:
+        if key := plan["category_id"]:
+            scores[key] = scores.get(key, 0) + 1
+    return [key for key in sorted(scores, key=scores.get, reverse=True) if scores[key]][:3]
+
+
 def suggest_plans(db, owner, description, amount, paid_on, category_id=None, exclude=None):
     """Rank the same candidates for the web inbox and Telegram without a network call."""
     from flat_expense.category_hints import CATEGORY_HINTS
 
     terms = _terms(description)
     previous = {}
-    for key, text in db.execute(
-        select(Expense.plan_id, Expense.description).where(
+    previous_categories = set()
+    for key, text, payment_category in db.execute(
+        select(Expense.plan_id, Expense.description, Expense.category_id).where(
             Expense.deleted.is_(False), Expense.plan_id.is_not(None)
         )
     ):
         previous.setdefault(key, set()).update(_terms(text))
+        if payment_category == category_id:
+            previous_categories.add(key)
     ranked = []
     for plan in list_plans(db, owner, limit=None):
         if plan["id"] == exclude:
             continue
-        category = plan["category"]
+        category = plan["category"] if plan["category_id"] else ""
         subject = _terms(plan["title"] + " " + plan["note"])
         score = 8 * len(subject & terms)
         score += 4 * len(previous.get(plan["id"], set()) & terms)
         score += 2 * len(_terms(category + " " + CATEGORY_HINTS.get(category, "")) & terms)
-        if category_id == plan["category_id"]:
+        if category_id and (
+            category_id == plan["category_id"] or plan["id"] in previous_categories
+        ):
             score += 4
         if not score:
             continue

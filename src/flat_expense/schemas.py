@@ -55,7 +55,7 @@ class ExpenseApplyToPlanIn(Input):
 
 class PlanIn(Input):
     title: Text
-    category_id: str
+    category_id: Text | None = None
     expected: Money | None = None
     agreed: Money | None = None
     due_month: date | None = None
@@ -73,6 +73,7 @@ class PlanEdit(PlanIn):
 
 class PlanPaymentIn(Input):
     amount: Payment
+    category_id: Text | None = None
     paid_on: date
     version: int = Field(ge=1)
     finalize: bool = False

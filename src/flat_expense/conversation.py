@@ -132,7 +132,9 @@ class Conversation:
             s.minor(values["amount"]),
             date.fromisoformat(values["paid_on"]),
         )
-        category_suggestions = list(dict.fromkeys(p["category_id"] for p in plans))
+        category_suggestions = s.suggest_payment_categories(
+            self.db, self.owner, values["description"], plans
+        )
         self.data = {
             "mode": "expense",
             "quick": True,
@@ -171,7 +173,10 @@ class Conversation:
                 plan
                 for plan in plans
                 if plan["category_id"] == category.id
-                or self.db.get(Category, plan["category_id"]).parent_id == category.id
+                or (
+                    plan["category_id"]
+                    and self.db.get(Category, plan["category_id"]).parent_id == category.id
+                )
             ]
         return [plan for plan in plans if self._plan_matches_query(plan, query)]
 
@@ -208,7 +213,12 @@ class Conversation:
         self.data.update(
             mode="pay_plan", id=plan.id, version=plan.version, keep_closed=plan.finalized
         )
-        return self.advance("confirm")
+        if not self.data["values"].get("category_id"):
+            self.data["values"]["category_id"] = plan.category_id
+        return self.payment_review()
+
+    def payment_review(self):
+        return self.advance("confirm" if self.data["values"].get("category_id") else "category")
 
     def next_missing(self):
         values = self.data["values"]
@@ -320,6 +330,13 @@ class Conversation:
         if step == "description" and v.get("description"):
             rows.append([self.cb("Оставить название покупки", "keep")])
         if step in ("category", "subcategory"):
+            if step == "category" and self.data["mode"] in ("plan", "edit_plan"):
+                prompts["category"] = (
+                    "Категория плана необязательна. Она будет подсказкой для новых оплат."
+                )
+                rows.append([self.cb("Без категории", "nocategory")])
+            if step == "category" and self.data["mode"] == "pay_plan":
+                prompts["category"] = "Выберите категорию оплаты. Категория плана не изменится."
             if step == "category" and self.data["mode"] == "expense" and v.get("description"):
                 rows.extend(self.payment_choices())
                 if rows:
@@ -358,8 +375,18 @@ class Conversation:
             if parent:
                 rows.append([self.cb("Без подкатегории", "root:" + parent)])
         if step == "confirm":
+            cat = (
+                s.category_view(self.db, s.owned(self.db, Category, self.owner, v["category_id"]))[
+                    "path"
+                ]
+                if v.get("category_id")
+                else "Без категории"
+            )
             if self.data["mode"] == "pay_plan":
                 plan = s.owned(self.db, Plan, self.owner, self.data["id"])
+                if not v.get("category_id"):
+                    v["category_id"] = plan.category_id
+                    return self.payment_review()
                 total = s.plan_amount_minor(plan)
                 payment = s.minor(v["amount"])
                 after = s.payment_totals(self.db, [plan.id]).get(plan.id, (0,))[0] + payment
@@ -368,6 +395,7 @@ class Conversation:
                     f"Записать оплату в план?\n{plan.title}\n{v.get('description', '')}\n"
                     f"План: {rub(s.money(total))}\n"
                     f"Новая оплата: {rub(v['amount'])} · {v['paid_on']}\n"
+                    f"Категория оплаты: {cat}\n"
                     f"Будет оплачено: {rub(s.money(after))}"
                 )
                 if self.data.get("keep_closed"):
@@ -375,6 +403,7 @@ class Conversation:
                         text + "\nПлан останется финализированным. Остаток в прогнозе — 0 ₽.",
                         [
                             [self.cb("Зачесть в закрытый план", "planpay:closed")],
+                            [self.cb("Изменить категорию", "paycategory")],
                             [self.cb("Отменить ввод", "cancel")],
                         ],
                     )
@@ -382,12 +411,10 @@ class Conversation:
                 rows = [
                     [self.cb("Сохранить оплату", "planpay:open")],
                     [self.cb("Сохранить и финализировать", "planpay:finalize")],
+                    [self.cb("Изменить категорию", "paycategory")],
                     [self.cb("Отменить ввод", "cancel")],
                 ]
                 return message(text, rows)
-            cat = s.category_view(
-                self.db, s.owned(self.db, Category, self.owner, v["category_id"])
-            )["path"]
             if self.data["mode"].endswith("expense"):
                 text = f"Сохранить расход?\n{v['description']}\nОплачено: {rub(v['amount'])} · {v['paid_on']}\n{cat}\n{v.get('note', '')}"
                 if self.data.get("ai_suggested"):
@@ -437,6 +464,8 @@ class Conversation:
             self.data["parent"] = c.id
             return self.advance("subcategory")
         self.data["values"]["category_id"] = c.id
+        if self.data["mode"] == "pay_plan":
+            return self.advance("confirm")
         if self.data.pop("review_field", False) or self.data.get("quick"):
             return self.next_missing()
         if self.data["mode"].startswith("edit"):
@@ -470,7 +499,7 @@ class Conversation:
             return self.prompt()
         self.data["values"] = v
         if self.data["mode"] == "pay_plan":
-            return self.advance("paid_on" if step == "amount" else "confirm")
+            return self.advance("paid_on") if step == "amount" else self.payment_review()
         if self.data.pop("review_field", False) or self.data.get("quick"):
             return self.next_missing()
         if self.data["mode"].startswith("edit"):
@@ -507,6 +536,7 @@ class Conversation:
                 v.get("description"),
                 v.get("note", ""),
                 allow_finalized=self.data.get("keep_closed", False),
+                category_id=v.get("category_id"),
             )
             self.attach_receipts(item["expense_id"])
             self.clear()
@@ -561,7 +591,7 @@ class Conversation:
                 ],
             ]
         if item["plan_id"] and not item["deleted"]:
-            rows = [[b for b in row if b["text"] not in ("План", "Категория")] for row in rows]
+            rows = [[b for b in row if b["text"] != "План"] for row in rows]
         if item["plan_id"]:
             item["plan_title"] = self.db.get(Plan, item["plan_id"]).title
         return message(expense_card(item), rows)
@@ -587,6 +617,9 @@ class Conversation:
                 ],
                 [
                     button("Примечание", "ep:note:" + identifier),
+                    button("Категория плана", "ep:category:" + identifier),
+                ],
+                [
                     button("В архив", f"askarch:{identifier}:{item['version']}"),
                 ],
             ]
@@ -594,7 +627,7 @@ class Conversation:
                 rows.insert(0, payment_actions)
         payments = s.list_expenses(self.db, self.owner, plan_id=identifier, limit=None)
         history = "".join(
-            f"\n{e['paid_on']} · {rub(e['amount'])} · {e['description']} · файлов {e['document_count']}"
+            f"\n{e['paid_on']} · {rub(e['amount'])} · {e['category']} · {e['description']} · файлов {e['document_count']}"
             for e in payments
         )
         return message(plan_card(item) + history, rows)
@@ -606,7 +639,7 @@ class Conversation:
         self.data = {
             "mode": "pay_plan",
             "step": "amount",
-            "values": {},
+            "values": {"category_id": plan.category_id},
             "id": identifier,
             "version": plan.version,
         }
@@ -630,7 +663,7 @@ class Conversation:
             }
             mode = "edit_expense"
         else:
-            allowed = {"expected", "agreed", "due_month", "title", "note"}
+            allowed = {"expected", "agreed", "due_month", "title", "note", "category"}
             item = s.plan_view(self.db, s.owned(self.db, Plan, self.owner, identifier))
             values = {
                 k: item[k]
@@ -741,6 +774,15 @@ class Conversation:
                 return message("Ввод отменён.")
             if action == "confirm" and step == "confirm":
                 return self.confirm()
+            if action == "paycategory" and step == "confirm" and self.data["mode"] == "pay_plan":
+                return self.advance("category")
+            if (
+                action == "nocategory"
+                and step == "category"
+                and self.data["mode"] in ("plan", "edit_plan")
+            ):
+                self.data["values"]["category_id"] = None
+                return self.advance("note" if self.data["mode"] == "plan" else "confirm")
             if action == "planpay" and step == "confirm" and self.data["mode"] == "pay_plan":
                 self.data["finalize"] = parts[3] == "finalize"
                 return self.confirm()
@@ -788,6 +830,8 @@ class Conversation:
             if action == "quickcat" and step == "category":
                 category = s.owned(self.db, Category, self.owner, parts[3])
                 self.data["values"]["category_id"] = category.id
+                if self.data["mode"] == "pay_plan":
+                    return self.advance("confirm")
                 return self.next_missing()
             if action == "catpage" and step in ("category", "subcategory"):
                 self.data["page"] = max(0, int(parts[3]))

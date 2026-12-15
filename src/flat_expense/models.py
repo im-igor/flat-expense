@@ -45,7 +45,7 @@ class Plan(Base):
     __tablename__ = "plans"
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
     title: Mapped[str] = mapped_column(String(500))
-    category_id: Mapped[str] = mapped_column(ForeignKey("categories.id"))
+    category_id: Mapped[str | None] = mapped_column(ForeignKey("categories.id"))
     expected_minor: Mapped[int | None] = mapped_column(BigInteger)
     agreed_minor: Mapped[int | None] = mapped_column(BigInteger)
     due_month: Mapped[date | None] = mapped_column(Date)

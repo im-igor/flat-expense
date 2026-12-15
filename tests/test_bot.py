@@ -94,6 +94,47 @@ def test_plan_and_expense_creation_are_independent(client, headers, category):
     assert expenses[0]["needs_review"] is True
 
 
+def test_bot_plan_without_category_requires_payment_choice(client, headers, category):
+    chat = Chat(client, headers)
+    for text in ["/plan", "Двери", "1500", "06.2027"]:
+        chat.send(text)
+    chat.click("Без категории")
+    chat.click("Пропустить")
+    chat.click("Подтвердить")
+    chat.send("500 аванс за двери")
+    reply = chat.click("Двери · 2027-06 · Без категории · 1 500,00 ₽")
+    assert "Выберите категорию оплаты" in reply["messages"][0]["text"]
+    chat.click("Ремонт")
+    chat.click("Работы")
+    chat.click("Сохранить оплату")
+    assert client.get("/v1/plans", headers=headers).json()[0]["category_id"] is None
+    assert client.get("/v1/expenses", headers=headers).json()[0]["category_id"] == category["id"]
+
+
+def test_bot_keeps_or_revises_payment_category_independently(client, headers, category):
+    delivery = client.post("/v1/categories", headers=headers, json={"name": "Доставка"}).json()
+    plan = make_plan(client, headers, category, expected="2500")
+    chat = Chat(client, headers)
+    choices = chat.send("300 доставка за двери")
+    assert "Подходит: Доставка" in str(choices)
+    chat.click("Подходит: Доставка")
+    preview = chat.click("Двери · 2027-06 · Ремонт → Работы · 2 500,00 ₽")
+    assert "Категория оплаты: Доставка" in preview["messages"][0]["text"]
+    chat.click("Сохранить оплату")
+    chat.click("Внести сумму")
+    chat.send("100")
+    preview = chat.click("Сегодня")
+    assert "Категория оплаты: Ремонт → Работы" in preview["messages"][0]["text"]
+    chat.click("Изменить категорию")
+    chat.click("Доставка")
+    chat.click("Сохранить оплату")
+    path = "/v1/plans/" + plan["id"]
+    assert client.get(path, headers=headers).json()["category_id"] == category["id"]
+    assert [e["category_id"] for e in client.get(path + "/expenses", headers=headers).json()] == [
+        delivery["id"]
+    ] * 2
+
+
 def test_expense_can_find_plan_by_word_and_record_payment(client, headers, category):
     plan = make_plan(client, headers, category, expected="2500")
     chat = Chat(client, headers)

@@ -509,7 +509,13 @@ def create_app(config: Settings | None = None, sessions=None):
             db,
             owner,
             idempotency_key,
-            {"action": "plan.payment", "id": identifier, **data.model_dump(mode="json")},
+            {
+                "action": "plan.payment",
+                "id": identifier,
+                **data.model_dump(
+                    mode="json", exclude={"category_id"} if data.category_id is None else set()
+                ),
+            },
             lambda: s.record_plan_payment(
                 db,
                 owner,
@@ -520,6 +526,7 @@ def create_app(config: Settings | None = None, sessions=None):
                 data.finalize,
                 data.description,
                 data.note,
+                category_id=data.category_id,
             ),
         )
 

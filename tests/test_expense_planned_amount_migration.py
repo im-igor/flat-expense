@@ -54,6 +54,9 @@ def test_migration_backfills_existing_expense_plan(tmp_path, monkeypatch):
         }
         assert not {"paid_amount_minor", "paid_on", "payment_status"} & set(plan_columns)
         assert plan_columns["finalized"][3] == 1
+        assert plan_columns["category_id"][3] == 0
+        assert columns["category_id"][3] == 1
+        assert len(sa.inspect(connection).get_check_constraints("plans")) == 2
         assert "plan_id" in columns and "needs_review" not in columns
     engine.dispose()
 

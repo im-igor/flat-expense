@@ -38,6 +38,72 @@ def test_expenses_and_plans_are_independent(client, headers, category):
     assert may["actual"] == "100000.00" and june["planned_remaining"] == "280000.00"
 
 
+def test_optional_plan_category_and_payment_default(client, headers, category):
+    plan = post(client, headers, "/v1/plans", "uncategorized", {"title": "Стены"}).json()
+    assert plan["category_id"] is None
+    path = "/v1/plans/" + plan["id"]
+    payment = {"amount": "120", "version": 1, "paid_on": "2027-05-01"}
+    assert post(client, headers, path + "/payment", "missing", payment).status_code == 400
+    assert not client.get(path + "/expenses", headers=headers).json()
+    payment["category_id"] = category["id"]
+    result = post(client, headers, path + "/payment", "explicit", payment).json()
+    assert result["category_id"] is None
+    assert (
+        client.get(path + "/expenses", headers=headers).json()[0]["category_id"] == category["id"]
+    )
+
+    path = "/v1/plans/" + make_plan(client, headers, category)["id"]
+    for key, selected in [("default", {}), ("override", {"category_id": category["parent_id"]})]:
+        data = {
+            "version": 1 if key == "default" else 2,
+            "paid_on": "2027-06-02",
+            "amount": "200",
+            **selected,
+        }
+        saved = post(client, headers, path + "/payment", key, data).json()
+        assert saved["category_id"] == category["id"]
+    original = client.get(path + "/expenses", headers=headers).json()
+    assert {e["category_id"] for e in original} == {category["id"], category["parent_id"]}
+    changed = client.put(
+        path,
+        headers={**headers, "Idempotency-Key": "clear"},
+        json={"title": "Двери", "category_id": None, "version": saved["version"]},
+    )
+    assert changed.status_code == 200 and changed.json()["category_id"] is None
+    assert client.get(path + "/expenses", headers=headers).json() == original
+
+
+def test_moving_and_editing_preserve_independent_categories(client, headers, category):
+    payment = make_expense(client, headers, category)
+    path = "/v1/expenses/" + payment["id"]
+    for index, key in enumerate([category["parent_id"], None], 1):
+        plan = make_plan(client, headers, category, key=f"plan-{index}", category_id=key)
+        moved = post(
+            client,
+            headers,
+            path + "/apply-to-plan",
+            f"move-{index}",
+            {"plan_id": plan["id"], "expense_version": index, "plan_version": 1},
+        )
+        assert moved.status_code == 200 and moved.json()["category_id"] == key
+        assert (
+            client.get("/v1/expenses", headers=headers).json()[0]["category_id"] == category["id"]
+        )
+    edited = client.put(
+        path,
+        headers={**headers, "Idempotency-Key": "edit"},
+        json={
+            "category_id": category["parent_id"],
+            "version": 3,
+            "description": "Доставка",
+            "amount": payment["amount"],
+            "paid_on": payment["paid_on"],
+        },
+    )
+    assert edited.json()["category_id"] == category["parent_id"]
+    assert client.get("/v1/plans/" + plan["id"], headers=headers).json()["category_id"] is None
+
+
 def test_plan_payment_keeps_one_plan_row_and_counts_only_remaining(client, headers, category):
     plan = make_plan(
         client, headers, category, key="flat-plan", expected="250000", due_month="2027-06-01"
