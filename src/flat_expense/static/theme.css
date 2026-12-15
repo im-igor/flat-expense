@@ -80,10 +80,6 @@ dialog::backdrop { background: #07100bcc; }
 .plan-totals { background: #22352c; }
 .toast { background: #2d654c; box-shadow: 0 10px 35px #00000066; }
 
-.ledger-table th:last-child,
-.ledger-table td:last-child { background: #19211e; box-shadow: -12px 0 14px -16px #000; }
-.ledger-table th:last-child { background: #1b2420; }
-.ledger-table tbody tr:hover td:last-child { background: #1e2b25; }
 .category-danger { border-color: #62403c; background: #30211f; }
 .category-missing-cell { background: #3d311b !important; box-shadow: inset 3px 0 #d5ae62; }
 .category-suggestion,

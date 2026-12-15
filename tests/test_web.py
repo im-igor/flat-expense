@@ -308,7 +308,10 @@ def test_ledger_shows_paid_values_missing_budgets_and_filtered_summary(browser):
     assert 'id="ledger-loan"' in asset
     assert "LOAN_CATEGORY_ID" in asset
     assert "ledger-type" not in asset
-    assert "<th>Дата</th><th>Категория 1</th><th>Категория 2</th><th>Описание</th>" in asset
+    assert (
+        '<th>Дата</th><th>Категория 1</th><th>Категория 2</th><th class="ledger-description">Описание</th>'
+        in asset
+    )
 
 
 def test_documents_from_telegram_open_a_distribution_dialog(browser):
