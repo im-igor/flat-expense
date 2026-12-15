@@ -1,4 +1,4 @@
-from conftest import make_plan, post
+from conftest import make_expense, make_plan, post
 from fastapi.testclient import TestClient
 
 from flat_expense.api import create_app
@@ -56,6 +56,8 @@ def test_full_expense_wizard_restarts_and_replay(client, headers, sessions, conf
         chat.client = restarted
         confirm = chat.last["messages"][0]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
         saved = chat.click("Распределить позже")
+        assert "Расход записан: 3 731,15 ₽" in saved["messages"][0]["text"]
+        assert "Ожидает распределения" in saved["messages"][0]["text"]
         duplicate = restarted.post(
             "/internal/telegram/update", headers=headers, json=chat.last_update
         )
@@ -67,6 +69,28 @@ def test_full_expense_wizard_restarts_and_replay(client, headers, sessions, conf
         assert expenses[0]["amount"] == "3731.15" and expenses[0]["paid_on"] == "2027-05-31"
         assert expenses[0]["planned_amount"] == "3731.15"
         assert expenses[0]["needs_review"] is True
+
+
+def test_edit_last_uses_creation_order_and_keeps_the_selected_expense(client, headers, category):
+    chat = Chat(client, headers)
+    assert "Расходов пока нет" in chat.send("/edit_last")["messages"][0]["text"]
+    make_expense(client, headers, category, paid_on="2027-06-01")
+    target = make_expense(
+        client, headers, category, "older", paid_on="2026-03-01", description="Краска"
+    )
+    assert "Краска" in chat.send("/edit_last")["messages"][0]["text"]
+    other = make_expense(client, headers, category, "other", description="Кисти")
+    chat.click("Оплачено")
+    preview = chat.send("421,50")
+    assert "Сохранить изменения?" in preview["messages"][0]["text"]
+    saved = chat.click("Подтвердить")
+    assert "Расход изменён: 421,50 ₽" in saved["messages"][0]["text"]
+    assert "Краска" in chat.click("Изменить расход")["messages"][0]["text"]
+    expenses = client.get("/v1/expenses", headers=headers).json()
+    assert len(expenses) == 3
+    assert [e["id"] for e in expenses if e["amount"] == "421.50"] == [target["id"]]
+    post(client, headers, f"/v1/expenses/{other['id']}/delete", "remove", {"version": 1})
+    assert "Краска" in chat.send("/edit_last")["messages"][0]["text"]
 
 
 def test_plan_and_expense_creation_are_independent(client, headers, category):
@@ -266,6 +290,9 @@ def test_receipt_plan_suggestion_and_replay_stay_in_same_chat(client, headers, c
     chat.send("/start")
     chat.click("Двери · 2027-06 · Ремонт → Работы · 3 000,00 ₽")
     saved = chat.click("Сохранить оплату")
+    assert "Расход записан: 1 000,00 ₽" in saved["messages"][0]["text"]
+    assert "Прикреплено файлов: 1" in saved["messages"][0]["text"]
+    assert "План: Двери" in saved["messages"][0]["text"]
     assert (
         client.post("/internal/telegram/update", headers=headers, json=chat.last_update).json()
         == saved
@@ -285,10 +312,47 @@ def test_bot_assigns_to_finalized_suggestion_without_reopening(client, headers, 
     preview = chat.click("Двери · 2027-06 · Ремонт → Работы · Финализировано")
     assert "останется финализированным" in preview["messages"][0]["text"]
     assert not client.get(path + "/expenses", headers=headers).json()
-    chat.click("Зачесть в закрытый план")
+    reply = chat.click("Зачесть в закрытый план")
+    assert "Расход записан: 500,00 ₽" in reply["messages"][0]["text"]
     saved = client.get(path, headers=headers).json()
     assert saved["payment_status"] == "finalized"
     assert saved["paid_amount"] == "500.00" and saved["remaining_amount"] == "0.00"
+    chat.click("Изменить расход")
+    chat.click("Оплачено")
+    chat.send("600")
+    chat.click("Отменить")
+    assert client.get(path, headers=headers).json() == saved
+    chat.send("/edit_last")
+    chat.click("Оплачено")
+    chat.send("550")
+    result = chat.click("Исправить и снова закрыть план")
+    assert "Расход изменён: 550,00 ₽" in result["messages"][0]["text"]
+    updated = client.get(path, headers=headers).json()
+    assert updated["payment_status"] == "finalized"
+    assert updated["paid_amount"] == "550.00" and updated["remaining_amount"] == "0.00"
+    assert updated["payment_count"] == 1
+
+
+def test_stale_edit_does_not_close_a_reopened_plan(client, headers, category):
+    plan = make_plan(client, headers, category)
+    path = "/v1/plans/" + plan["id"]
+    closed = post(
+        client,
+        headers,
+        path + "/payment",
+        "pay",
+        {"version": 1, "paid_on": "2026-04-01", "amount": "500", "finalize": True},
+    ).json()
+    chat = Chat(client, headers)
+    chat.send("/edit_last")
+    chat.click("Оплачено")
+    chat.send("600")
+    reopened = post(
+        client, headers, path + "/reopen", "reopen", {"version": closed["version"]}
+    ).json()
+    reply = chat.click("Исправить и снова закрыть план")
+    assert "уже изменён" in reply["messages"][0]["text"]
+    assert client.get(path, headers=headers).json() == reopened
 
 
 def test_new_plan_from_bot_is_linked_and_paid(client, headers, category):
@@ -296,7 +360,9 @@ def test_new_plan_from_bot_is_linked_and_paid(client, headers, category):
     chat.send("1500 вывоз мусора")
     chat.click("Ремонт")
     chat.click("Работы")
-    chat.click("Создать новый план")
+    reply = chat.click("Создать новый план")
+    assert "Расход записан: 1 500,00 ₽" in reply["messages"][0]["text"]
+    assert "План: вывоз мусора" in reply["messages"][0]["text"]
     (plan,) = client.get("/v1/plans", headers=headers).json()
     (payment,) = client.get("/v1/expenses", headers=headers).json()
     assert payment["plan_id"] == plan["id"]

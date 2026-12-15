@@ -97,9 +97,10 @@ class Conversation:
         return message(
             "Быстрый ввод: сначала сумма, затем описание. Например: «3 731,15 штукатурка и 3 мешка клея». "
             "Бот предложит подходящие планы; перед записью проверьте карточку.\n\n"
-            + "Учёт расходов на квартиру\n\nКаждая оплата хранится отдельно. План и фактическая цена покупки не считаются оплатой.\n\n/expense — расход\n/plan — будущая покупка\n/expenses — последние расходы\n/plans — будущие планы\n/month — текущий месяц (или /month 2027-06)\n/forecast — прогноз\n/undated — планы без даты\n/deleted — удалённые расходы\n/archive — архив планов\n/categories — категории\n/cancel — отменить ввод",
+            + "Учёт расходов на квартиру\n\nКаждая оплата хранится отдельно. План и фактическая цена покупки не считаются оплатой.\n\n/expense — расход\n/edit_last — изменить последний расход\n/plan — будущая покупка\n/expenses — последние расходы\n/plans — будущие планы\n/month — текущий месяц (или /month 2027-06)\n/forecast — прогноз\n/undated — планы без даты\n/deleted — удалённые расходы\n/archive — архив планов\n/categories — категории\n/cancel — отменить ввод",
             [
                 [button("Записать расход", "new:expense"), button("Добавить план", "new:plan")],
+                [button("Изменить последний расход", "edit_last")],
                 [button("Расходы", "list:expenses:0"), button("Планы", "list:plans:0")],
                 [button("Этот месяц", "month"), button("Прогноз", "forecast")],
             ],
@@ -416,7 +417,12 @@ class Conversation:
                 ]
                 return message(text, rows)
             if self.data["mode"].endswith("expense"):
-                text = f"Сохранить расход?\n{v['description']}\nОплачено: {rub(v['amount'])} · {v['paid_on']}\n{cat}\n{v.get('note', '')}"
+                heading = (
+                    "Сохранить изменения?"
+                    if self.data["mode"] == "edit_expense"
+                    else "Сохранить расход?"
+                )
+                text = f"{heading}\n{v['description']}\nОплачено: {rub(v['amount'])} · {v['paid_on']}\n{cat}\n{v.get('note', '')}"
                 if self.data.get("ai_suggested"):
                     text += "\n\nЧерновик подготовлен с ИИ. Проверьте сумму, дату и категорию."
                 if self.data["mode"] == "expense":
@@ -424,6 +430,12 @@ class Conversation:
             else:
                 text = f"Сохранить план?\n{v['title']}\n{cat}\nПлан: {rub(v.get('expected'))}\nФактическая цена: {rub(v.get('agreed'))}\nМесяц: {(v.get('due_month') or 'без даты')[:7]}\n{v.get('note', '')}"
             rows = [[self.cb("Подтвердить", "confirm"), self.cb("Отменить", "cancel")]]
+            if self.data.get("closed_plan_version"):
+                text += "\nПлан финализирован. Для правки я открою его и сразу закрою снова."
+                rows = [
+                    [self.cb("Исправить и снова закрыть план", "confirm")],
+                    [self.cb("Отменить", "cancel")],
+                ]
             if self.data["mode"] == "expense":
                 rows = self.payment_choices() + [
                     [self.cb("Найти план", "findplan"), self.cb("Создать новый план", "makeplan")],
@@ -538,23 +550,18 @@ class Conversation:
                 allow_finalized=self.data.get("keep_closed", False),
                 category_id=v.get("category_id"),
             )
-            self.attach_receipts(item["expense_id"])
-            self.clear()
-            return self.show_plan(item["id"])
+            return self.expense_saved(item["expense_id"], item)
         if mode.endswith("expense"):
             data = ExpenseIn.model_validate(v)
             item = (
-                s.update_expense(self.db, self.owner, self.data["id"], data, self.data["version"])
-                if mode.startswith("edit")
+                self.save_edit(data)
+                if mode == "edit_expense"
                 else s.add_expense(self.db, self.owner, data)
             )
-            self.attach_receipts(item["id"])
+            plan = None
             if self.data.get("create_plan"):
                 plan = s.plan_from_expense(self.db, self.owner, item["id"], item["version"])
-                self.clear()
-                return self.show_plan(plan["id"])
-            self.clear()
-            return self.show_expense(item["id"])
+            return self.expense_saved(item["id"], plan)
         data = PlanIn.model_validate(v)
         item = (
             s.update_plan(self.db, self.owner, self.data["id"], data, self.data["version"])
@@ -564,20 +571,76 @@ class Conversation:
         self.clear()
         return self.show_plan(item["id"])
 
-    def attach_receipts(self, expense_id):
+    def save_edit(self, data):
+        identifier, version = self.data["id"], self.data["version"]
+        closed_version = self.data.get("closed_plan_version")
+        # All three operations share confirm()'s savepoint and the same row locks.
+        if closed_version:
+            expense = s.locked_expense(self.db, self.owner, identifier, version)
+            s.reopen_plan(self.db, self.owner, expense.plan_id, closed_version)
+        item = s.update_expense(self.db, self.owner, identifier, data, version)
+        if closed_version:
+            plan = self.db.get(Plan, item["plan_id"])
+            s.finalize_plan(self.db, self.owner, plan.id, plan.version)
+        return item
+
+    def expense_saved(self, expense_id, plan):
         for doc in self.data.get("receipts", []):
             s.attach_document(self.db, self.owner, doc, "expense", expense_id)
+        expense = s.owned(self.db, Expense, self.owner, expense_id)
+        if plan is None and expense.plan_id:
+            plan = s.plan_view(self.db, self.db.get(Plan, expense.plan_id))
+        heading = "Расход изменён" if self.data["mode"] == "edit_expense" else "Расход записан"
+        text = (
+            f"{heading}: {rub(s.money(expense.amount_minor))}\n"
+            f"{expense.description} · {expense.paid_on:%d.%m.%Y}"
+        )
+        if self.data.get("receipts"):
+            text += f"\nПрикреплено файлов: {len(self.data['receipts'])}"
+        rows = [[button("Изменить расход", "ve:" + expense_id)]]
+        if plan:
+            text += f"\nПлан: {plan['title']}"
+            actions = [button("Открыть план", "vp:" + plan["id"])]
+            if plan["payment_status"] == "finalized":
+                text += "\nПлан финализирован."
+            else:
+                text += f"\nОсталось: {rub(plan['remaining_amount'])}"
+                actions.append(button("Внести сумму", "payp:" + plan["id"]))
+            rows.append(actions)
+        else:
+            text += "\nОжидает распределения."
+        self.clear()
+        return message(text, rows)
+
+    def edit_last(self):
+        identifier = self.db.scalar(
+            select(Expense.id)
+            .where(Expense.deleted.is_(False))
+            .order_by(Expense.created_at.desc(), Expense.id.desc())
+            .limit(1)
+        )
+        if identifier is None:
+            return message("Расходов пока нет. /expense — записать расход.")
+        return self.show_expense(identifier)
 
     def show_expense(self, identifier):
         item = s.expense_view(self.db, s.owned(self.db, Expense, self.owner, identifier))
+        plan = self.db.get(Plan, item["plan_id"]) if item["plan_id"] else None
+        if plan:
+            item["plan_title"] = plan.title
         if item["deleted"]:
             rows = [[button("Восстановить", f"restoree:{identifier}:{item['version']}")]]
+        elif plan and plan.archived:
+            return message(
+                expense_card(item) + "\nДля правки сначала восстановите план из архива.",
+                [[button("Открыть план", "vp:" + plan.id)]],
+            )
         else:
+            amounts = [button("Оплачено", "ed:amount:" + identifier)]
+            if not plan:
+                amounts.insert(0, button("План", "ed:planned_amount:" + identifier))
             rows = [
-                [
-                    button("План", "ed:planned_amount:" + identifier),
-                    button("Оплачено", "ed:amount:" + identifier),
-                ],
+                amounts,
                 [
                     button("Дата", "ed:paid_on:" + identifier),
                     button("Описание", "ed:description:" + identifier),
@@ -586,14 +649,9 @@ class Conversation:
                     button("Примечание", "ed:note:" + identifier),
                     button("Категория", "ed:category:" + identifier),
                 ],
-                [
-                    button("Удалить", f"askdele:{identifier}:{item['version']}"),
-                ],
             ]
-        if item["plan_id"] and not item["deleted"]:
-            rows = [[b for b in row if b["text"] != "План"] for row in rows]
-        if item["plan_id"]:
-            item["plan_title"] = self.db.get(Plan, item["plan_id"]).title
+            if not plan or not plan.finalized:
+                rows.append([button("Удалить", f"askdele:{identifier}:{item['version']}")])
         return message(expense_card(item), rows)
 
     def show_plan(self, identifier):
@@ -647,9 +705,18 @@ class Conversation:
         return self.prompt()
 
     def edit(self, kind, field, identifier):
+        closed_version = None
         if kind == "ed":
             allowed = {"amount", "planned_amount", "paid_on", "description", "note", "category"}
             item = s.expense_view(self.db, s.owned(self.db, Expense, self.owner, identifier))
+            if item["deleted"]:
+                return self.show_expense(identifier)
+            if item["plan_id"]:
+                plan = self.db.get(Plan, item["plan_id"])
+                if plan.archived:
+                    return self.show_expense(identifier)
+                if plan.finalized:
+                    closed_version = plan.version
             values = {
                 k: item[k]
                 for k in (
@@ -679,6 +746,8 @@ class Conversation:
             "id": identifier,
             "version": item["version"],
         }
+        if closed_version:
+            self.data["closed_plan_version"] = closed_version
         self.save()
         return self.prompt()
 
@@ -734,6 +803,8 @@ class Conversation:
         if cmd == "/cancel":
             self.clear()
             return message("Ввод отменён. /start — меню.")
+        if cmd in ("/edit_last", "/edit"):
+            return self.edit_last()
         if cmd in ("/expense", "/plan"):
             self.ensure_categories()
             if cmd == "/expense" and arg:
@@ -841,6 +912,8 @@ class Conversation:
         if parts[0] == "new" and parts[1] in ("expense", "plan"):
             self.ensure_categories()
             return self.start(parts[1])
+        if parts[0] == "edit_last":
+            return self.edit_last()
         if parts[0] == "ve":
             return self.show_expense(parts[1])
         if parts[0] == "vp":
