@@ -195,6 +195,39 @@ def test_reopen_finalized_plan_restores_payment_and_forecast(client, headers, ca
     assert payment.json()["paid_amount"] == f"{int(amount) + 1000:.2f}"
 
 
+@pytest.mark.parametrize(
+    "amount,finalize,status",
+    [("100", True, "finalized"), ("250000", False, "paid"), ("260000", False, "overpaid")],
+)
+def test_assign_to_closed_suggestion_preserves_actual_and_forecast(
+    client, headers, category, amount, finalize, status
+):
+    plan = make_plan(client, headers, category)
+    path = "/v1/plans/" + plan["id"]
+    closed = post(
+        client,
+        headers,
+        path + "/payment",
+        "pay",
+        {"version": 1, "paid_on": "2027-06-02", "amount": amount, "finalize": finalize},
+    ).json()
+    archived = make_plan(client, headers, category, key="archived")
+    post(client, headers, "/v1/plans/" + archived["id"] + "/archive", "archive", {"version": 1})
+    expense = make_expense(client, headers, category)
+    entry = "/v1/expenses/" + expense["id"]
+    (option,) = client.get(entry + "/suggestions", headers=headers).json()
+    assert (option["id"], option["payment_status"]) == (plan["id"], status)
+    before = report(client, headers)["months"]
+    request = {"expense_version": 1, "plan_version": 1, "plan_id": plan["id"]}
+    assert post(client, headers, entry + "/apply-to-plan", "stale", request).status_code == 409
+    request["plan_version"] = closed["version"]
+    result = post(client, headers, entry + "/apply-to-plan", "assign", request).json()
+    assert result["payment_status"] == ("finalized" if finalize else "overpaid")
+    assert result["remaining_amount"] == "0.00" and result["payment_count"] == 2
+    assert result["paid_amount"] == f"{int(amount) + 100000}.00"
+    assert report(client, headers)["months"] == before
+
+
 def test_reopened_plan_accepts_reviewed_expense_with_document(client, headers, category, sessions):
     plan = make_plan(client, headers, category)
     closed = post(

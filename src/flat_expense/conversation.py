@@ -43,14 +43,13 @@ def expense_card(item):
     )
 
 
+CLOSED_LABELS = {"paid": "Оплачено", "finalized": "Финализировано", "overpaid": "Перерасход"}
+
+
 def plan_card(item):
-    status = {
-        "planned": "План",
-        "partial": "Частично оплачено",
-        "paid": "Оплачено",
-        "finalized": "Финализировано",
-        "overpaid": "Перерасход",
-    }.get(item.get("payment_status"), "План")
+    status = {**CLOSED_LABELS, "partial": "Частично оплачено"}.get(
+        item.get("payment_status"), "План"
+    )
     return (
         f"{'Архив' if item['archived'] else 'План'}: {item['title']}\n{item['category']}\n"
         f"Плановая сумма: {rub(item['planned_amount'])}\nОплачено: {rub(item['paid_amount'])}"
@@ -61,7 +60,8 @@ def plan_card(item):
 
 def plan_choice_label(item):
     month = (item["due_month"] or "без даты")[:7]
-    return f"{item['title']} · {month} · {item['category']} · {rub(item['remaining_amount'])}"
+    label = CLOSED_LABELS.get(item["payment_status"]) or rub(item["remaining_amount"])
+    return f"{item['title']} · {month} · {item['category']} · {label}"
 
 
 class Conversation:
@@ -164,11 +164,7 @@ class Conversation:
 
     def matching_plans(self, query="", category_id=None):
         """Return active plans filtered just like the ledger's word/category controls."""
-        plans = [
-            plan
-            for plan in s.list_plans(self.db, self.owner, limit=10000)
-            if plan["payment_status"] != "finalized"
-        ]
+        plans = s.list_plans(self.db, self.owner, limit=None)
         if category_id:
             category = s.owned(self.db, Category, self.owner, category_id)
             plans = [
@@ -208,8 +204,10 @@ class Conversation:
         return self.select_payment_plan(identifier)
 
     def select_payment_plan(self, identifier):
-        plan = s.locked_plan(self.db, self.owner, identifier)
-        self.data.update(mode="pay_plan", id=plan.id, version=plan.version)
+        plan = s.locked_plan(self.db, self.owner, identifier, allow_finalized=True)
+        self.data.update(
+            mode="pay_plan", id=plan.id, version=plan.version, keep_closed=plan.finalized
+        )
         return self.advance("confirm")
 
     def next_missing(self):
@@ -273,7 +271,7 @@ class Conversation:
                 [[self.cb(category.name, "searchcat:" + category.id)] for category in categories]
             )
             return message(
-                "Найдите открытый план. Отправьте слово из названия, примечания или категории, "
+                "Найдите план. Отправьте слово из названия, примечания или категории, "
                 "либо выберите категорию.",
                 rows,
             )
@@ -312,7 +310,7 @@ class Conversation:
             return message(
                 "Выберите план для зачисления оплаты:"
                 if plans
-                else "Открытых планов по этому запросу не найдено.",
+                else "Планов по этому запросу не найдено.",
                 rows,
             )
         if step == "paid_on":
@@ -370,8 +368,17 @@ class Conversation:
                     f"Записать оплату в план?\n{plan.title}\n{v.get('description', '')}\n"
                     f"План: {rub(s.money(total))}\n"
                     f"Новая оплата: {rub(v['amount'])} · {v['paid_on']}\n"
-                    f"Будет оплачено: {rub(s.money(after))} · Осталось: {rub(s.money(remaining))}"
+                    f"Будет оплачено: {rub(s.money(after))}"
                 )
+                if self.data.get("keep_closed"):
+                    return message(
+                        text + "\nПлан останется финализированным. Остаток в прогнозе — 0 ₽.",
+                        [
+                            [self.cb("Зачесть в закрытый план", "planpay:closed")],
+                            [self.cb("Отменить ввод", "cancel")],
+                        ],
+                    )
+                text += f" · Осталось: {rub(s.money(remaining))}"
                 rows = [
                     [self.cb("Сохранить оплату", "planpay:open")],
                     [self.cb("Сохранить и финализировать", "planpay:finalize")],
@@ -499,6 +506,7 @@ class Conversation:
                 self.data.get("finalize", False),
                 v.get("description"),
                 v.get("note", ""),
+                allow_finalized=self.data.get("keep_closed", False),
             )
             self.attach_receipts(item["expense_id"])
             self.clear()

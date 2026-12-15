@@ -28,7 +28,19 @@
   padding: 7px 0;
 }
 
+#unassigned-notice {text-decoration:none;border:1px solid color-mix(in srgb,var(--amber) 35%,transparent)}
+#unassigned-notice strong {white-space:nowrap}
+#unassigned-notice:hover strong {text-decoration:underline}
+#view-unassigned .list-row {flex-wrap:wrap}
+#view-unassigned .list-body {flex-basis:180px;overflow-wrap:anywhere}
+#view-unassigned .list-body strong {white-space:normal;max-width:none;font-size:14px}
+#view-unassigned .list-body small {font-size:12px}
+#view-unassigned .list-amount {font-size:14px}
 #assignment {width:min(590px,94vw);max-height:90dvh;overflow:auto}
+#assignment .dialog-head {position:sticky;top:0;background:var(--paper);z-index:1}
+#assignment .dialog-head button {flex-shrink:0}
+#assignment .assignment-choice>span:last-child {white-space:normal}
+#assignment .assignment-choice .badge {max-width:none}
 .assignment-body {padding:0 24px 24px;display:grid;gap:14px;min-width:0}
 .assignment-body h3,.assignment-body p {margin:0;overflow-wrap:anywhere}
 .assignment-body p:empty {display:none}

@@ -1,4 +1,4 @@
-from conftest import make_plan
+from conftest import make_plan, post
 from fastapi.testclient import TestClient
 
 from flat_expense.api import create_app
@@ -233,6 +233,21 @@ def test_receipt_plan_suggestion_and_replay_stay_in_same_chat(client, headers, c
     assert len(payments) == 1 and payments[0]["description"] == "Аванс за двери"
     assert payments[0]["amount"] == "1000.00" and payments[0]["document_count"] == 1
     assert client.get("/v1/documents/inbox", headers=headers).json() == []
+
+
+def test_bot_assigns_to_finalized_suggestion_without_reopening(client, headers, category):
+    plan = make_plan(client, headers, category)
+    path = "/v1/plans/" + plan["id"]
+    post(client, headers, path + "/finalize", "finish", {"version": 1})
+    chat = Chat(client, headers)
+    chat.send("500 аванс за двери")
+    preview = chat.click("Двери · 2027-06 · Ремонт → Работы · Финализировано")
+    assert "останется финализированным" in preview["messages"][0]["text"]
+    assert not client.get(path + "/expenses", headers=headers).json()
+    chat.click("Зачесть в закрытый план")
+    saved = client.get(path, headers=headers).json()
+    assert saved["payment_status"] == "finalized"
+    assert saved["paid_amount"] == "500.00" and saved["remaining_amount"] == "0.00"
 
 
 def test_new_plan_from_bot_is_linked_and_paid(client, headers, category):

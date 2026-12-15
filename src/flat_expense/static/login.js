@@ -16,6 +16,7 @@ form.addEventListener('submit', async event => {
       body: JSON.stringify({password: form.password.value}),
     });
     if (!response.ok) throw new Error(response.status === 429 ? 'Слишком много попыток. Подождите несколько минут.' : 'Неверный пароль.');
+    try { sessionStorage.removeItem('flat-expense.defer-assignment'); } catch {}
     location.replace('/');
   } catch (error) {
     errorBox.textContent = error.message || 'Не удалось войти.';

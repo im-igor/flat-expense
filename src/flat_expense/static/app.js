@@ -152,7 +152,7 @@ async function pages(path) {
     if (batch.length < 100) return items;
   }
 }
-async function loadData() {
+async function loadData({initial=false, paymentId=null}={}) {
   const sequence = ++state.loadSequence;
   const [categories, expenses, deleted, plans, archived, loan] = await Promise.all([
     request('/v1/categories'), pages('/v1/expenses'), pages('/v1/expenses?deleted=true'), pages('/v1/plans'), pages('/v1/plans?archived=true'), request('/v1/loan')
@@ -167,7 +167,7 @@ async function loadData() {
   $('#global-error').classList.add('hidden');
   render();
   await loadReport();
-  await syncAssignments();
+  if(sequence===state.loadSequence)await syncAssignments(initial, paymentId);
 }
 async function loadReport() {
   const sequence = ++state.reportSequence;
@@ -200,7 +200,7 @@ function planStatus(plan) {
 }
 function navigate(view) {
   if (view === 'expenses' || view === 'plans') view = 'ledger';
-  const nextView=['overview','ledger','documents','loan','categories'].includes(view) ? view : 'overview';
+  const nextView=['overview','ledger','unassigned','documents','loan','categories'].includes(view) ? view : 'overview';
   if(nextView==='ledger'&&state.view!=='ledger')state.ledgerAutoPosition=true;
   if(nextView==='documents'&&state.view!=='documents')attachedDocumentsLoaded=false;
   state.view = nextView;
@@ -210,7 +210,7 @@ function navigate(view) {
     a.classList.toggle('active', active);
     if (active) a.setAttribute('aria-current','page'); else a.removeAttribute('aria-current');
   });
-  const titles = {overview:['Обзор','Понимать, сколько уже потрачено и что ещё впереди.'], ledger:['Расходы и планы','Оплаты и будущие расходы в одной хронологии.'], documents:['Документы','Все прикреплённые файлы и связанные с ними статьи.'], loan:['Займ','График платежей, материальная выгода и налог по ставке Банка России.'], categories:['Категории','Два уровня, чтобы расходы всегда были на своём месте.']};
+  const titles = {overview:['Обзор','Понимать, сколько уже потрачено и что ещё впереди.'], ledger:['Расходы и планы','Оплаты и будущие расходы в одной хронологии.'], unassigned:['Нераспределённые расходы','Эти оплаты уже учтены в расходах. Выберите для каждой существующий план или создайте новый.'], documents:['Документы','Все прикреплённые файлы и связанные с ними статьи.'], loan:['Займ','График платежей, материальная выгода и налог по ставке Банка России.'], categories:['Категории','Два уровня, чтобы расходы всегда были на своём месте.']};
   $('#page-title').textContent = titles[state.view][0];
   $('#page-subtitle').textContent = titles[state.view][1];
   render();
@@ -219,7 +219,11 @@ function render() {
   document.querySelectorAll('.view').forEach(v => v.classList.add('hidden'));
   if (!state.ready) return;
   $(`#view-${state.view}`).classList.remove('hidden');
-  ({overview:renderOverview, ledger:renderLedger, documents:renderDocuments, loan:renderLoan, categories:renderCategories})[state.view]();
+  const pending=pendingPayments();
+  const notice=$('#unassigned-notice');
+  notice.classList.toggle('hidden',!pending.length||state.view==='unassigned');
+  $('span',notice).textContent='Без плана: '+pending.length+' · '+pendingTotal(pending);
+  ({overview:renderOverview, ledger:renderLedger, unassigned:renderUnassigned, documents:renderDocuments, loan:renderLoan, categories:renderCategories})[state.view]();
 }
 function metrics() {
   const expenses = state.expenses.filter(e => !e.deleted);
@@ -1012,7 +1016,8 @@ async function saveForm(event) {
     if(current.fromPayment||current.kind==='plan-payment')expandedPlans.add(result.id);
     await closeEditor(true);
     notify(current.kind==='expense'||current.kind==='plan-payment'?'Оплата сохранена':current.kind==='plan'?'План сохранён':current.item?'Категория переименована':'Категория добавлена');
-    try { await loadData(); } catch(error) { showError(new Error('Запись сохранена, но данные не удалось обновить. Перезагрузите страницу. '+error.message)); }
+    const paymentId=current.kind==='expense'&&!current.item?.id?result.id:null;
+    try { await loadData({paymentId}); } catch(error) { showError(new Error('Запись сохранена, но данные не удалось обновить. Перезагрузите страницу. '+error.message)); }
   } catch(error) {showFormError(error);}
   finally {button.disabled=false;button.textContent='Сохранить';}
 }
@@ -1042,31 +1047,51 @@ async function deletePlan(id) {
 }
 const assignment=$('#assignment');
 let activePayment=null;
+let assignmentQueue=false;
 let documentInboxPending=true;
 function pendingPayments(){
   return state.expenses.filter(e=>!e.deleted&&!e.plan_id);
 }
+function pendingTotal(items){
+  return rub(items.reduce((sum,e)=>sum+cents(e.amount),0n));
+}
+function renderUnassigned(){
+  const items=pendingPayments();
+  $('#view-unassigned').innerHTML=items.length?`<article class="card">
+    <div class="card-head"><div><h2>Без плана · ${items.length}</h2><p>${pendingTotal(items)}</p></div>
+      <button class="button secondary" data-action="start-queue">Разобрать по очереди</button></div>
+    <div class="compact-list">${items.map(e=>`<div class="list-row">
+      <div class="list-body"><strong>${esc(e.description)}</strong><small>${dateLabel(e.paid_on)} · ${esc(e.category)}</small>
+        ${e.note?`<small>${esc(e.note)}</small>`:''}</div>
+      ${documentButton('expense',e)}
+      <span class="list-amount">${rub(e.amount)}</span>
+      <button class="text-button" data-action="move-payment" data-id="${e.id}">Выбрать план →</button>
+    </div>`).join('')}</div></article>`
+    : '<div class="notice">Все расходы распределены. <a class="text-button" href="#ledger">К планам →</a></div>';
+}
 function choiceMarkup(plan){
+  const closed=['paid','overpaid','finalized'].includes(plan.payment_status);
   return `<button type="button" class="assignment-choice" data-action="choose-plan" data-id="${plan.id}">
     <span><strong>${esc(plan.title)}</strong><small>${esc(plan.category)} · ${monthLabel(plan.due_month)}</small></span>
-    <span>${plan.remaining_amount===null?'Без оценки':'Осталось '+rub(plan.remaining_amount)}</span></button>`;
+    <span>${closed?planStatus(plan)+'<small>Оплачено '+rub(plan.paid_amount)+'</small>':plan.remaining_amount===null?'Без оценки':'Осталось '+rub(plan.remaining_amount)}</span></button>`;
 }
 function matchingTargets(search){
   const words=normalizedText(search).split(' ').filter(Boolean);
-  return state.plans.filter(p=>!p.archived&&p.payment_status!=='finalized'&&p.id!==activePayment?.plan_id
+  return state.plans.filter(p=>!p.archived&&p.id!==activePayment?.plan_id
     &&words.every(word=>normalizedText([p.title,p.category,p.note].join(' ')).includes(word)));
 }
 function filterTargets(search){
   const targets=matchingTargets(search);
   $('#assignment-targets').innerHTML=targets.map(choiceMarkup).join('')||'<p class="muted">Нет подходящих планов</p>';
 }
-async function showAssignment(expense){
+async function showAssignment(expense,queue=false){
+  assignmentQueue=queue;
   activePayment=expense;
   const moving=!!expense.plan_id;
   assignment.innerHTML=`<div class="dialog-head"><div>
     <p class="eyebrow">${moving?'Смена плана':'Осталось распределить · '+pendingPayments().length}</p>
     <h2 id="assignment-title">${moving?'Перенести оплату':'Выберите план для оплаты'}</h2></div>
-    ${moving?'<button class="icon-button" data-action="cancel-move" aria-label="Отмена">×</button>':'<button class="text-button" data-action="logout">Выйти</button>'}</div>
+    ${moving?'<button class="icon-button" data-action="close-assignment" aria-label="Отмена">×</button>':'<button class="button secondary" data-action="close-assignment">Отложить</button>'}</div>
     <section class="assignment-body">
       <div class="payment-preview"><small>${dateLabel(expense.paid_on)} · ${esc(expense.category)}</small>
         <h3>${esc(expense.description)} ${documentButton('expense',expense)}</h3>
@@ -1081,7 +1106,6 @@ async function showAssignment(expense){
       ${moving?'':`<div class="assignment-footer"><button class="text-button" data-action="edit-expense" data-id="${expense.id}">Изменить расход</button>
         <button class="text-button danger-text" data-action="delete-expense" data-id="${expense.id}">Удалить ошибочный расход</button></div>`}
     </section>`;
-  assignment.setAttribute('closedby',moving?'closerequest':'none');
   if(!assignment.open)assignment.showModal();
   assignment.scrollTop=0;
   filterTargets('');
@@ -1092,25 +1116,39 @@ async function showAssignment(expense){
     if(!options.length)$('#all-targets').open=true;
   }catch(error){if(activePayment===expense)$('#all-targets').open=true;}
 }
-async function syncAssignments(){
-  const pending=pendingPayments();
-  if(pending.length){
-    await showAssignment(pending[0]);
-    return;
-  }
+async function finishAssignment(){
   activePayment=null;
+  assignmentQueue=false;
   assignment.close();
   if(documentInboxPending){
     documentInboxPending=false;
     await openDocumentInbox();
   }
 }
-assignment.addEventListener('close',()=>{
-  if(pendingPayments().length&&!assignment.open)assignment.showModal();
-});
+async function syncAssignments(initial,paymentId){
+  const pending=pendingPayments();
+  if(initial&&state.view!=='unassigned'){
+    let deferred=false;
+    try{deferred=sessionStorage.getItem('flat-expense.defer-assignment')==='1';}catch{}
+    if(!deferred&&pending.length)return showAssignment(pending[0],true);
+  }
+  // An unrelated save must not restart a deferred queue or replace the selected payment.
+  const selected=state.expenses.find(e=>e.id===(paymentId||activePayment?.id)&&!e.deleted);
+  if(selected&&(!selected.plan_id||selected.plan_id===activePayment?.plan_id)){
+    return showAssignment(selected,assignmentQueue);
+  }
+  if(assignmentQueue&&pending.length)return showAssignment(pending[0],true);
+  await finishAssignment();
+}
+async function deferAssignment(){
+  if(!activePayment?.plan_id){
+    try{sessionStorage.setItem('flat-expense.defer-assignment','1');}catch{}
+  }
+  await finishAssignment();
+}
 assignment.addEventListener('cancel',event=>{
-  if(pendingPayments().length)event.preventDefault();
-  else activePayment=null;
+  event.preventDefault();
+  deferAssignment().catch(showError);
 });
 async function assignPayment(planId){
   const e=activePayment;
@@ -1118,7 +1156,8 @@ async function assignPayment(planId){
   if(planId){
     const plan=state.plans.find(p=>p.id===planId);
     if(!plan)return;
-    if(!await confirmAction('Зачесть оплату?',`${rub(e.amount)} · ${e.description} → ${plan.title}`,'Зачесть'))return;
+    const note=plan.payment_status==='finalized'?' План останется финализированным. Остаток в прогнозе — 0 ₽.':'';
+    if(!await confirmAction('Зачесть оплату?',`${rub(e.amount)} · ${e.description} → ${plan.title}${note}`,'Зачесть'))return;
     await mutation('/v1/expenses/'+e.id+'/apply-to-plan','POST',{plan_id:planId,expense_version:e.version,plan_version:plan.version});
     expandedPlans.add(planId);
   }else{
@@ -1196,7 +1235,8 @@ async function handleAction(event) {
       renderLedger();
     }
     else if(action==='move-payment')await showAssignment(state.expenses.find(e=>e.id===id));
-    else if(action==='cancel-move'){assignment.close();activePayment=null;}
+    else if(action==='start-queue')await showAssignment(pendingPayments()[0],true);
+    else if(action==='close-assignment')await deferAssignment();
     else if(action==='choose-plan'||action==='create-for-payment'){
       target.disabled=true;
       try{await assignPayment(id);}finally{target.disabled=false;}
@@ -1333,7 +1373,7 @@ async function start() {
     state.start=addMonths(state.today,-1);state.end=state.moveMonth>state.start?state.moveMonth:addMonths(state.start,11);
     const existing=await request('/v1/categories');
     if(!existing.length)await request('/v1/categories/seed',{method:'POST'});
-    await loadData();
+    await loadData({initial:true});
   } catch(error){$('#loading').classList.add('hidden');showError(error);}
 }
 initSidebar();

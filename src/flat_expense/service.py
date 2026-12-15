@@ -640,8 +640,10 @@ def record_plan_payment(
     finalize: bool = False,
     description=None,
     note="",
+    *,
+    allow_finalized=False,
 ):
-    item = locked_plan(db, owner, identifier, version)
+    item = locked_plan(db, owner, identifier, version, allow_finalized=allow_finalized)
     if amount_minor <= 0:
         raise DomainError("Сумма оплаты должна быть больше нуля.")
     before = plan_view(db, item)
@@ -657,7 +659,7 @@ def record_plan_payment(
         ),
         plan=item,
     )
-    item.finalized = finalize
+    item.finalized = item.finalized or finalize
     item.version += 1
     db.flush()
     result = plan_view(db, item)
@@ -703,7 +705,9 @@ def apply_expense_to_plan(db, owner, expense_id, plan_id, expense_version, plan_
         raise DomainError("Оплата уже в этом плане.", 409)
     # Opposite transfers must acquire both plan locks in the same order.
     plans = {
-        key: locked_plan(db, owner, key, plan_version if key == plan_id else None)
+        key: locked_plan(
+            db, owner, key, plan_version if key == plan_id else None, allow_finalized=key == plan_id
+        )
         for key in sorted(filter(None, (expense.plan_id, plan_id)))
     }
     before = expense_view(db, expense)
@@ -830,7 +834,7 @@ def suggest_plans(db, owner, description, amount, paid_on, category_id=None, exc
         previous.setdefault(key, set()).update(_terms(text))
     ranked = []
     for plan in list_plans(db, owner, limit=None):
-        if plan["id"] == exclude or plan["payment_status"] in ("finalized", "paid", "overpaid"):
+        if plan["id"] == exclude:
             continue
         category = plan["category"]
         subject = _terms(plan["title"] + " " + plan["note"])

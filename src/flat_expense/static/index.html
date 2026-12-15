@@ -31,10 +31,14 @@
       <div><p class="eyebrow">РАСХОДЫ НА КВАРТИРУ</p><h1 id="page-title">Обзор</h1><p id="page-subtitle" class="muted">Понимать, сколько уже потрачено и что ещё впереди.</p></div>
       <div class="header-actions"><button class="button secondary theme-toggle" id="theme-toggle" type="button" aria-pressed="true" title="Включить светлую тему"><span id="theme-toggle-icon" aria-hidden="true">☀</span><span id="theme-toggle-label">Светлая тема</span></button><button class="button secondary" data-action="new-plan">Запланировать</button><button class="button primary" data-action="new-expense"><span aria-hidden="true">＋</span> Записать оплату</button></div>
     </header>
+    <a class="notice hidden" id="unassigned-notice" href="#unassigned">
+      <span></span><strong>Разобрать →</strong>
+    </a>
     <div id="global-error" class="notice error hidden" role="alert"></div>
     <div id="loading" class="loading" role="status"><span class="spinner"></span>Загружаю ваш учёт…</div>
     <section id="view-overview" class="view hidden" aria-label="Обзор расходов"></section>
     <section id="view-ledger" class="view hidden" aria-label="Расходы и планы"></section>
+    <section id="view-unassigned" class="view hidden" aria-label="Нераспределённые расходы"></section>
     <section id="view-documents" class="view hidden" aria-label="Прикреплённые документы"></section>
     <section id="view-loan" class="view hidden" aria-label="График займа"></section>
     <section id="view-categories" class="view hidden" aria-label="Категории"></section>
