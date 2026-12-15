@@ -41,7 +41,11 @@ def upgrade():
         op.execute(sa.text(f"ALTER TABLE {table} DROP CONSTRAINT IF EXISTS {constraint}"))
 
     op.add_column("drafts", sa.Column("id", sa.Integer(), nullable=True))
-    op.execute(sa.text("UPDATE drafts SET id = numbered.id FROM (SELECT ctid, row_number() OVER () AS id FROM drafts) AS numbered WHERE drafts.ctid = numbered.ctid"))
+    op.execute(
+        sa.text(
+            "UPDATE drafts SET id = numbered.id FROM (SELECT ctid, row_number() OVER () AS id FROM drafts) AS numbered WHERE drafts.ctid = numbered.ctid"
+        )
+    )
     op.execute(sa.text("ALTER TABLE drafts ALTER COLUMN id SET NOT NULL"))
     op.execute(sa.text("ALTER TABLE drafts DROP CONSTRAINT drafts_pkey"))
     op.execute(sa.text("ALTER TABLE drafts ADD PRIMARY KEY (id)"))
@@ -60,9 +64,13 @@ def upgrade():
     ):
         op.drop_column(table, "owner_id")
 
-    op.create_unique_constraint("categories_parent_key_name_key", "categories", ["parent_key", "name"])
+    op.create_unique_constraint(
+        "categories_parent_key_name_key", "categories", ["parent_key", "name"]
+    )
     op.create_unique_constraint("requests_key_key", "requests", ["key"])
-    op.create_unique_constraint("import_batches_source_sha256_key", "import_batches", ["source_sha256"])
+    op.create_unique_constraint(
+        "import_batches_source_sha256_key", "import_batches", ["source_sha256"]
+    )
     op.create_unique_constraint("loan_periods_period_index_key", "loan_periods", ["period_index"])
     op.create_unique_constraint(
         "loan_import_batches_source_sha256_key", "loan_import_batches", ["source_sha256"]

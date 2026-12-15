@@ -110,10 +110,7 @@ def _update(db, owner: int, item: Plan, **changes) -> None:
 
 def apply_future_plan(db, owner: int) -> dict:
     roots = {
-        item.name: item
-        for item in db.scalars(
-            select(Category).where(Category.parent_id.is_(None))
-        )
+        item.name: item for item in db.scalars(select(Category).where(Category.parent_id.is_(None)))
     }
     repair = roots.get("Ремонт")
     if repair is None:
@@ -207,9 +204,7 @@ def apply_future_plan(db, owner: int) -> dict:
         material_count += 1
 
     purchase_titles = [title for _, title, _ in TECH_PURCHASES] + OTHER_PURCHASES
-    found_purchases = list(
-        db.scalars(select(Plan).where(Plan.title.in_(purchase_titles)))
-    )
+    found_purchases = list(db.scalars(select(Plan).where(Plan.title.in_(purchase_titles))))
     purchase_by_title = {}
     for item in found_purchases:
         if item.title in purchase_by_title:

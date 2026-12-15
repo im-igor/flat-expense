@@ -202,11 +202,7 @@ def import_xlsx(db, owner: int, path: Path):
 def remove_historical_plan_cards(db, owner: int) -> dict:
     """Remove synthetic historical plan cards left by older imports."""
 
-    items = list(
-        db.scalars(
-            select(Plan).where(Plan.title.in_(HISTORICAL_PLAN_TITLES))
-        )
-    )
+    items = list(db.scalars(select(Plan).where(Plan.title.in_(HISTORICAL_PLAN_TITLES))))
     removed = []
     for item in items:
         view = s.plan_view(db, item)
