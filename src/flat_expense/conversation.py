@@ -3,6 +3,7 @@
 from datetime import date
 from decimal import Decimal
 from hashlib import blake2b
+from time import time
 from uuid import uuid4
 
 from pydantic import ValidationError
@@ -15,6 +16,9 @@ from flat_expense.models import Category, Draft, Expense, Plan
 from flat_expense.schemas import ExpenseIn, PlanIn
 
 APP_SCOPE = 1
+PENDING_RECEIPT_TTL_SECONDS = 10 * 60
+PENDING_RECEIPTS_KEY = "_pending_receipts"
+PENDING_RECEIPTS_AT_KEY = "_pending_receipts_at"
 
 
 def button(text, callback):
@@ -77,14 +81,56 @@ class Conversation:
             db.add(self.draft)
             db.flush()
         self.data = dict(self.draft.data)
+        self.pending_receipts = self.data.pop(PENDING_RECEIPTS_KEY, [])
+        pending_at = self.data.pop(PENDING_RECEIPTS_AT_KEY, None)
+        if (
+            not isinstance(self.pending_receipts, list)
+            or not self.pending_receipts
+            or not isinstance(pending_at, (int, float))
+            or time() - pending_at > PENDING_RECEIPT_TTL_SECONDS
+        ):
+            self.pending_receipts = []
+            pending_at = None
+        self.pending_receipts_at = pending_at
+
+    def persist(self):
+        data = dict(self.data)
+        if self.pending_receipts:
+            data[PENDING_RECEIPTS_KEY] = list(self.pending_receipts)
+            data[PENDING_RECEIPTS_AT_KEY] = self.pending_receipts_at
+        self.draft.data = data
 
     def save(self):
-        self.data["nonce"] = uuid4().hex[:8]
-        self.draft.data = dict(self.data)
+        if self.data:
+            self.data["nonce"] = uuid4().hex[:8]
+        self.persist()
 
     def clear(self):
         self.data = {}
-        self.draft.data = {}
+        self.pending_receipts = []
+        self.pending_receipts_at = None
+        self.persist()
+
+    def hold_receipt_for_next_payment(self, identifier):
+        if not self.pending_receipts:
+            self.pending_receipts_at = time()
+        if identifier not in self.pending_receipts:
+            self.pending_receipts.append(identifier)
+        self.persist()
+
+    def attach_pending_receipts(self):
+        if self.data.get("mode") not in ("expense", "pay_plan") or not self.pending_receipts:
+            return 0
+        if len(self.pending_receipts) != 1:
+            self.pending_receipts = []
+            self.pending_receipts_at = None
+            self.persist()
+            return -1
+        self.data["receipts"] = [*self.data.get("receipts", []), self.pending_receipts[0]]
+        self.pending_receipts = []
+        self.pending_receipts_at = None
+        self.persist()
+        return 1
 
     def ensure_categories(self):
         if self.db.scalar(select(Category.id).limit(1)) is None:
@@ -977,6 +1023,17 @@ def process_update(db, allowed_ids, update, ai=None):
                 reply = (
                     conversation.command(text) if text.startswith("/") else conversation.input(text)
                 )
+                attached = conversation.attach_pending_receipts()
+                if attached == 1:
+                    reply["text"] = (
+                        "Документ прикрепится при сохранении оплаты.\n" + reply["text"]
+                    )
+                elif attached == -1:
+                    reply["text"] = (
+                        "В чате несколько новых документов. "
+                        "Оставила их во входящих для отдельного распределения.\n"
+                        + reply["text"]
+                    )
             elif msg.get("document") or msg.get("photo"):
                 receipt = msg.get("stored_document_id")
                 caption = msg.get("caption", "")
@@ -985,6 +1042,8 @@ def process_update(db, allowed_ids, update, ai=None):
                     and not conversation.data
                     and extract_leading_payment(caption, s.today())["is_expense"]
                 ):
+                    conversation.pending_receipts = []
+                    conversation.pending_receipts_at = None
                     reply = conversation.quick_expense(caption)
                 elif (
                     receipt
@@ -992,11 +1051,21 @@ def process_update(db, allowed_ids, update, ai=None):
                     and conversation.data.get("mode") in ("expense", "pay_plan")
                 ):
                     reply = conversation.prompt()
+                elif receipt and not caption and not conversation.data:
+                    conversation.hold_receipt_for_next_payment(receipt)
+                    reply = message(
+                        "Документ сохранён. Если сейчас отправите сумму и описание оплаты, "
+                        "прикреплю его к этой оплате."
+                    )
                 else:
                     return {"chat_id": telegram_user_id, "messages": [], "callback_query_id": None}
-                conversation.data["receipts"] = [*conversation.data.get("receipts", []), receipt]
-                conversation.draft.data = dict(conversation.data)
-                reply["text"] = "Чек прикрепится при сохранении оплаты.\n" + reply["text"]
+                if conversation.data.get("mode") in ("expense", "pay_plan"):
+                    conversation.data["receipts"] = [
+                        *conversation.data.get("receipts", []),
+                        receipt,
+                    ]
+                    conversation.persist()
+                    reply["text"] = "Чек прикрепится при сохранении оплаты.\n" + reply["text"]
             else:
                 reply = message("Поддерживаются текст, PDF, изображения, DOCX и XLSX.")
         except (s.DomainError, ValidationError) as error:
