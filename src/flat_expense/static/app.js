@@ -118,9 +118,10 @@ function notify(text) {
   toastTimer = setTimeout(() => $('#toast').classList.add('hidden'), 4200);
 }
 function showError(error) {
-  const box = $('#assignment[open] #assignment-error') || $('#global-error');
+  const box = $('#document-list-dialog[open] #document-error') || $('#assignment[open] #assignment-error') || $('#global-error');
   box.textContent = error.message || 'Не удалось загрузить данные. Попробуйте обновить страницу.';
   box.classList.remove('hidden');
+  if(box.id==='document-error')box.scrollIntoView({block:'nearest'});
 }
 async function request(path, options = {}) {
   const controller = new AbortController();
@@ -688,21 +689,25 @@ function fileSize(bytes) {
 }
 function documentRow(item, inbox=false) {
   const source=item.source==='forwarded'?'переслано из Telegram':item.source==='telegram'?'Telegram':'веб';
-  return `<li class="document-row"><div class="document-info"><strong>${esc(item.filename)}</strong><small>${esc(source)} · ${fileSize(item.size_bytes)}${item.note?' · '+esc(item.note):''}</small></div><div class="document-actions"><button type="button" class="text-button" data-action="open-document" data-id="${item.id}">${item.previewable?'Открыть':'Скачать'}</button>${inbox?'<button type="button" class="text-button" data-action="attach-document" data-id="'+item.id+'">Прикрепить</button>':''}<button type="button" class="text-button danger-text" data-action="delete-document" data-id="${item.id}">Удалить</button></div></li>`;
+  const url=`/v1/documents/${encodeURIComponent(item.id)}/content`;
+  return `<li class="document-row">
+    <div class="document-info"><strong>${esc(item.filename)}</strong><small>${esc(source)} · ${fileSize(item.size_bytes)}${item.note?' · '+esc(item.note):''}</small></div>
+    <div class="document-actions">
+      ${item.previewable?`<a class="text-button" href="${url}" target="_blank" rel="noopener">Открыть</a>`:''}
+      <a class="text-button" href="${url}" download="${esc(item.filename)}">Скачать</a>
+      ${inbox?`<button type="button" class="text-button" data-action="attach-document" data-id="${item.id}">Прикрепить</button>`:''}
+      <button type="button" class="text-button danger-text" data-action="delete-document" data-id="${item.id}">Удалить</button>
+    </div></li>`;
 }
-function documentButton(kind, item) {
+function documentButton(kind, item, card=false) {
   const paymentCount=kind==='plan'
     ? paymentsFor(item).reduce((sum,payment)=>sum+(payment.document_count||0),0) : 0;
   const count=(item.document_count||0)+paymentCount;
-  if (!count) return '';
-  const label=kind==='plan'
+  const label=!count?'Прикрепить документ':kind==='plan'
     ? `Документы: ${count} (план — ${item.document_count||0}, оплаты — ${paymentCount})`
     : `Документы: ${count}`;
-  return `<button type="button" class="document-button" data-action="quick-documents" data-kind="${kind}" data-id="${item.id}" aria-label="${label}" title="${label}">📎 ${count}</button>`;
-}
-function documentQuickRow(item) {
-  const source=item.source==='forwarded'?'переслано из Telegram':item.source==='telegram'?'Telegram':'веб';
-  return `<li class="document-row"><div class="document-info"><strong>${esc(item.filename)}</strong><small>${esc(source)} · ${fileSize(item.size_bytes)}${item.note?' · '+esc(item.note):''}</small></div><div class="document-actions"><button type="button" class="text-button" data-action="open-document" data-id="${item.id}">${item.previewable?'Открыть':'Скачать'}</button></div></li>`;
+  const caption=!count?(card?label:'+'):card?`Документы · ${count}`:count;
+  return `<button type="button" class="${card?'button secondary':'document-button'}" data-action="quick-documents" data-kind="${kind}" data-id="${item.id}" aria-label="${label}" title="${label}">📎 ${caption}</button>`;
 }
 async function loadAttachedDocuments() {
   if(attachedDocumentsLoading)return;
@@ -873,9 +878,14 @@ async function saveDocumentMove() {
   $('#document-move-dialog').close();
   if(documentMove===move)documentMove=null;
 }
-function quickDocumentGroups(kind, documents) {
-  if(!documents.length)return '<p class="document-empty">Документы не найдены.</p>';
-  const list=files=>`<ul class="document-list">${files.map(documentQuickRow).join('')}</ul>`;
+function requestRecordDocuments(kind, identifier) {
+  return request(kind==='plan'
+    ? `/v1/plans/${identifier}/documents?include_payments=true`
+    : `/v1/expenses/${identifier}/documents`);
+}
+function documentGroups(kind, documents) {
+  if(!documents.length)return '<p class="document-empty">Пока нет прикреплённых документов.</p>';
+  const list=files=>`<ul class="document-list">${files.map(file=>documentRow(file)).join('')}</ul>`;
   if(kind==='expense')return list(documents);
   const groups=new Map();
   for(const file of documents){
@@ -891,70 +901,87 @@ function quickDocumentGroups(kind, documents) {
     return `<section><h3>${title} · ${files.length}</h3>${list(files)}</section>`;
   }).join('');
 }
+let documentTarget=null;
 async function openDocumentList(kind, identifier) {
   const item=(kind==='expense'?state.expenses:state.plans).find(value=>value.id===identifier);
   if (!item) throw new Error('Запись не найдена. Обновите список.');
-  const dialog=$('#document-list-dialog'), panel=$('#document-list-content');
+  documentTarget={kind,identifier};
   $('#document-list-title').textContent=kind==='expense'?item.description:item.title;
-  panel.innerHTML='<div class="document-dialog-body"><p class="muted">Загружаю документы…</p></div>';
-  dialog.showModal();
-  try {
-    const documents=await request(kind==='plan'
-      ? `/v1/plans/${identifier}/documents?include_payments=true`
-      : `/v1/expenses/${identifier}/documents`);
-    panel.innerHTML=`<div class="document-dialog-body">${quickDocumentGroups(kind,documents)}<div class="form-actions"><button type="button" class="button secondary" data-action="close-document-list">Закрыть</button></div></div>`;
-  } catch(error) { panel.innerHTML=`<div class="document-dialog-body"><p class="form-error">${esc(error.message)}</p></div>`; }
+  $('#document-list-dialog').showModal();
+  await loadDocumentPanel();
 }
 function documentContentType(file) {
   if(file.type) return file.type;
   const extension=file.name.toLocaleLowerCase('en').split('.').pop();
   return {pdf:'application/pdf',jpg:'image/jpeg',jpeg:'image/jpeg',png:'image/png',webp:'image/webp',heic:'image/heic',heif:'image/heif',docx:'application/vnd.openxmlformats-officedocument.wordprocessingml.document',xlsx:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}[extension]||'application/octet-stream';
 }
-async function loadDocumentPanel(kind, identifier) {
-  const panel=$('#documents');
-  if(!panel) return;
+async function loadDocumentPanel() {
+  const target=documentTarget;
+  const panel=$('#document-list-content');
+  if(!target||!$('#document-list-dialog').open)return;
+  const {kind,identifier}=target;
+  panel.innerHTML='<div class="document-dialog-body"><p class="muted">Загружаю документы…</p></div>';
   try {
-    const [documents,inbox]=await Promise.all([request(`/v1/${kind==='expense'?'expenses':'plans'}/${identifier}/documents`),request('/v1/documents/inbox')]);
-    if(!editing||editing.kind!==kind||editing.item?.id!==identifier) return;
-    panel.innerHTML=`<h3>Документы</h3><p class="muted">PDF и изображения открываются в браузере. Размер файла — до 20 МБ.</p><ul class="document-list">${documents.length?documents.map(item=>documentRow(item)).join(''):'<li class="document-empty">Пока нет прикреплённых документов.</li>'}</ul><div class="document-upload"><input id="document-file" type="file" accept=".pdf,.jpg,.jpeg,.png,.webp,.heic,.heif,.docx,.xlsx,application/pdf,image/jpeg,image/png,image/webp,image/heic,image/heif,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"><input id="document-note" maxlength="500" placeholder="Подпись (необязательно)"><button type="button" class="button secondary" data-action="upload-document">Прикрепить файл</button></div>${inbox.length?`<h3 class="document-inbox-title">Документы из Telegram</h3><ul class="document-list">${inbox.map(item=>documentRow(item,true)).join('')}</ul>`:''}`;
-  } catch(error) { panel.innerHTML=`<p class="form-error">${esc(error.message)}</p>`; }
+    const [documents,inbox]=await Promise.all([
+      requestRecordDocuments(kind,identifier),
+      request('/v1/documents/inbox')
+    ]);
+    if(documentTarget!==target)return;
+    panel.innerHTML=`<div class="document-dialog-body">
+      <h3>Документы · ${documents.length}</h3>
+      ${documentGroups(kind,documents)}
+      <p class="muted">Прикрепить к ${kind==='plan'?'плану':'оплате'} · до 20 МБ</p>
+      <p id="document-error" class="form-error hidden" role="alert"></p>
+      <div class="document-upload"><input id="document-file" type="file" accept=".pdf,.jpg,.jpeg,.png,.webp,.heic,.heif,.docx,.xlsx,application/pdf,image/jpeg,image/png,image/webp,image/heic,image/heif,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"><input id="document-note" maxlength="500" placeholder="Подпись (необязательно)"><button type="button" class="button secondary" data-action="upload-document">Прикрепить файл</button></div>${inbox.length?`<h3 class="document-inbox-title">Документы из Telegram</h3><ul class="document-list">${inbox.map(item=>documentRow(item,true)).join('')}</ul>`:''}
+      <div class="form-actions"><button type="button" class="button secondary" data-action="close-document-list">Закрыть</button></div>
+    </div>`;
+  } catch(error) {
+    if(documentTarget===target)panel.innerHTML=`<p class="form-error">${esc(error.message)}</p>`;
+  }
+}
+async function refreshDocumentViews(target) {
+  attachedDocumentsLoaded=false;
+  await loadData();
+  if(state.view==='documents')await loadAttachedDocuments();
+  for(const button of document.querySelectorAll('#record-form [data-action="quick-documents"], #assignment [data-action="quick-documents"]')){
+    const {kind,id}=button.dataset;
+    const item=(kind==='expense'?state.expenses:state.plans).find(entry=>entry.id===id);
+    if(item)button.outerHTML=documentButton(kind,item,!!button.closest('.documents'));
+  }
+  if(target===documentTarget)await loadDocumentPanel();
 }
 async function uploadDocument() {
-  if(!editing?.item?.id || !['expense','plan'].includes(editing.kind)) throw new Error('Сначала сохраните запись.');
+  const target=documentTarget;
+  const {kind,identifier}=target;
   const file=$('#document-file')?.files?.[0];
   if(!file) throw new Error('Выберите файл.');
   if(file.size>20*1024*1024) throw new Error('Размер одного файла не должен превышать 20 МБ.');
   const note=$('#document-note')?.value.trim()||'';
-  const type=editing.kind==='expense'?'expenses':'plans';
-  const url=`/v1/${type}/${editing.item.id}/documents?`+new URLSearchParams({filename:file.name,note});
+  const type=kind==='expense'?'expenses':'plans';
+  const url=`/v1/${type}/${identifier}/documents?`+new URLSearchParams({filename:file.name,note});
   const response=await fetch(url,{method:'POST',credentials:'same-origin',headers:{'X-Flat-Expense':'web','Idempotency-Key':requestKey(),'Content-Type':documentContentType(file)},body:file});
   let result;try{result=await response.json();}catch{throw new Error('Сервер вернул непонятный ответ.');}
   if(!response.ok)throw new Error(result.detail||'Не удалось прикрепить файл.');
   notify('Документ прикреплён');
-  await loadData();
-  if(state.view==='documents'){attachedDocumentsLoaded=false;await loadAttachedDocuments();}
-  await loadDocumentPanel(editing.kind,editing.item.id);
+  await refreshDocumentViews(target);
 }
 async function attachDocument(identifier) {
-  if(!editing?.item?.id || !['expense','plan'].includes(editing.kind)) throw new Error('Откройте оплату или план.');
-  await mutation(`/v1/documents/${identifier}/attach?`+new URLSearchParams({target_type:editing.kind,target_id:editing.item.id}),'PUT',{});
+  const target=documentTarget;
+  const params=new URLSearchParams({target_type:target.kind,target_id:target.identifier});
+  await mutation(`/v1/documents/${identifier}/attach?`+params,'PUT',{});
+  inboxDocuments=inboxDocuments.filter(item=>item.id!==identifier);
+  if($('#document-inbox-dialog').open)renderDocumentInbox();
   notify('Документ прикреплён');
-  await loadData();
-  if(state.view==='documents'){attachedDocumentsLoaded=false;await loadAttachedDocuments();}
-  await loadDocumentPanel(editing.kind,editing.item.id);
+  await refreshDocumentViews(target);
 }
 async function deleteDocument(identifier) {
+  const target=documentTarget;
   if(!await confirmAction('Удалить документ?','Файл будет удалён из рабочего учёта без возможности восстановления.','Удалить')) return;
   await mutation(`/v1/documents/${identifier}`,'DELETE',{});
   notify('Документ удалён');
   inboxDocuments=inboxDocuments.filter(item=>item.id!==identifier);
   if($('#document-inbox-dialog').open)renderDocumentInbox();
-  await loadData();
-  if(state.view==='documents'){
-    attachedDocumentsLoaded=false;
-    await loadAttachedDocuments();
-  }
-  if(editing?.item?.id&&['expense','plan'].includes(editing.kind)) await loadDocumentPanel(editing.kind,editing.item.id);
+  await refreshDocumentViews(target);
 }
 function openEditor(kind, item=null, focusField='') {
   if (!state.ready) return;
@@ -990,7 +1017,7 @@ function openEditor(kind, item=null, focusField='') {
     fields=(item?.id?field('category_group','Группа',`<input id="category_group" value="${esc(parent?.name||'Основная категория')}" disabled>`,'Уровень категории после создания не меняется.',true):field('parent_id','Группа',`<select id="parent_id" name="parent_id"><option value="">Новая основная категория</option>${state.categories.filter(c=>!c.parent_id).map(c=>`<option value="${c.id}" ${c.id===parentId?'selected':''}>Подкатегория: ${esc(c.name)}</option>`).join('')}</select>`,'',true))+field('name','Название',`<input id="name" name="name" required maxlength="120" placeholder="Например, Материалы" value="${esc(item?.name||'')}">`,'',true);
   }
   const readOnly=!!item&&(item.deleted||item.archived);
-  const documentSection=item?.id&&(kind==='expense'||kind==='plan')?'<section id="documents" class="documents"><p class="muted">Загружаю документы…</p></section>':'';
+  const documentSection=item?.id&&(kind==='expense'||kind==='plan')?`<section class="documents">${documentButton(kind,item,true)}</section>`:'';
   const categoryRemoval=kind==='category'&&item?`<div class="category-danger"><h3>Удаление и замена</h3>${item.child_count?'<p>У этой группы есть подкатегории. Сначала удалите или замените их.</p>':item.expense_count||item.plan_count?`<p>Категория используется: ${plural(item.expense_count,'оплата','оплаты','оплат')} и ${plural(item.plan_count,'план','плана','планов')}. Выберите, куда их перенести.</p><select id="replacement_category"><option value="">Выберите категорию для замены</option>${state.categories.filter(c=>c.id!==item.id&&!c.child_count).map(c=>`<option value="${c.id}">${esc(c.path)}</option>`).join('')}</select><button type="button" class="button danger" data-action="remove-category" data-id="${item.id}">Заменить везде и удалить</button>`:'<p>Категория нигде не используется.</p><button type="button" class="button danger" data-action="remove-category" data-id="'+item.id+'">Удалить категорию</button>'}</div>`:'';
   $('#editor-content').innerHTML=`<form id="record-form" class="editor-form"><div id="form-error" class="form-error hidden" role="alert"></div><div class="form-grid">${fields}</div>
     ${categoryRemoval}${kind==='plan'&&item?.id?planHistory(item):''}${documentSection}
@@ -998,7 +1025,6 @@ function openEditor(kind, item=null, focusField='') {
   if (readOnly) $('#record-form').querySelectorAll('input,textarea,select,.category-create-toggle,.inline-category button').forEach(el=>el.disabled=true);
   editing.initial=formSnapshot();
   $('#editor').showModal();
-  if(documentSection) loadDocumentPanel(kind,item.id);
   if(focusField&&!readOnly)requestAnimationFrame(()=>{
     const control=document.getElementById(focusField);
     if(!control||control.disabled)return;
@@ -1312,8 +1338,13 @@ async function handleAction(event) {
     }
     else if (action==='save-document-move') await saveDocumentMove();
     else if (action==='close-document-move') {$('#document-move-dialog').close();documentMove=null;}
-    else if (action==='upload-document') await uploadDocument();
-    else if (action==='attach-document') await attachDocument(id);
+    else if (action==='upload-document'||action==='attach-document') {
+      target.disabled=true;
+      try {
+        if(action==='upload-document')await uploadDocument();
+        else await attachDocument(id);
+      } finally {target.disabled=false;}
+    }
     else if (action==='delete-document') await deleteDocument(id);
     else if (action==='open-document') window.open(`/v1/documents/${encodeURIComponent(id)}/content`,'_blank','noopener');
     else if (action==='close-dialog') await closeEditor();
@@ -1404,6 +1435,12 @@ document.addEventListener('change',async event=>{
 });
 $('#editor').addEventListener('cancel',event=>{event.preventDefault();closeEditor();});
 $('#document-inbox-dialog').addEventListener('cancel',event=>{event.preventDefault();event.currentTarget.close();});
+$('#document-list-dialog').addEventListener('close',event=>{
+  if(!event.currentTarget.open){
+    documentTarget=null;
+    $('#document-list-content').replaceChildren();
+  }
+});
 $('#document-list-dialog').addEventListener('cancel',event=>{event.preventDefault();event.currentTarget.close();});
 $('#document-move-dialog').addEventListener('cancel',event=>{event.preventDefault();event.currentTarget.close();documentMove=null;});
 window.addEventListener('hashchange',()=>navigate(location.hash.slice(1)));
