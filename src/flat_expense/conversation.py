@@ -1,5 +1,6 @@
 """Durable bot conversations. No Telegram network calls in this module."""
 
+from copy import deepcopy
 from datetime import date
 from decimal import Decimal
 from hashlib import blake2b
@@ -19,6 +20,7 @@ APP_SCOPE = 1
 PENDING_RECEIPT_TTL_SECONDS = 10 * 60
 PENDING_RECEIPTS_KEY = "_pending_receipts"
 PENDING_RECEIPTS_AT_KEY = "_pending_receipts_at"
+PENDING_RECEIPT_NOTE_KEY = "_pending_receipt_note"
 
 
 def button(text, callback):
@@ -80,25 +82,32 @@ class Conversation:
             self.draft = Draft(id=draft_id, data={})
             db.add(self.draft)
             db.flush()
-        self.data = dict(self.draft.data)
+        # Keep nested lists and values separate so SQLAlchemy sees each JSON change.
+        self.data = deepcopy(self.draft.data)
         self.pending_receipts = self.data.pop(PENDING_RECEIPTS_KEY, [])
         pending_at = self.data.pop(PENDING_RECEIPTS_AT_KEY, None)
+        self.pending_receipt_note = self.data.pop(PENDING_RECEIPT_NOTE_KEY, "")
         if (
             not isinstance(self.pending_receipts, list)
-            or not self.pending_receipts
+            or (not self.pending_receipts and not self.pending_receipt_note)
             or not isinstance(pending_at, (int, float))
-            or time() - pending_at > PENDING_RECEIPT_TTL_SECONDS
+            or time() - pending_at > (PENDING_RECEIPT_TTL_SECONDS if self.pending_receipts else 60)
         ):
             self.pending_receipts = []
             pending_at = None
+            self.pending_receipt_note = ""
+        elif not isinstance(self.pending_receipt_note, str):
+            self.pending_receipt_note = ""
         self.pending_receipts_at = pending_at
 
     def persist(self):
         data = dict(self.data)
-        if self.pending_receipts:
+        if self.pending_receipts or self.pending_receipt_note:
             data[PENDING_RECEIPTS_KEY] = list(self.pending_receipts)
             data[PENDING_RECEIPTS_AT_KEY] = self.pending_receipts_at
-        self.draft.data = data
+            if self.pending_receipt_note:
+                data[PENDING_RECEIPT_NOTE_KEY] = self.pending_receipt_note
+        self.draft.data = deepcopy(data)
 
     def save(self):
         if self.data:
@@ -109,28 +118,57 @@ class Conversation:
         self.data = {}
         self.pending_receipts = []
         self.pending_receipts_at = None
+        self.pending_receipt_note = ""
         self.persist()
 
-    def hold_receipt_for_next_payment(self, identifier):
-        if not self.pending_receipts:
+    def collect_receipt(self, identifier=None, note=""):
+        if not self.pending_receipts and (identifier or not self.pending_receipt_note):
             self.pending_receipts_at = time()
-        if identifier not in self.pending_receipts:
+        if identifier and identifier not in self.pending_receipts:
             self.pending_receipts.append(identifier)
+        # One extra character lets the review card warn about the note limit.
+        self.pending_receipt_note = self.combine_notes(self.pending_receipt_note, note)[:4001]
         self.persist()
+
+    @staticmethod
+    def combine_notes(existing, addition):
+        existing = (existing or "").strip()
+        addition = (addition or "").strip()
+        if not addition or f"\n\n{addition}\n\n" in f"\n\n{existing}\n\n":
+            return existing
+        return "\n\n".join(filter(None, (existing, addition)))
 
     def attach_pending_receipts(self):
-        if self.data.get("mode") not in ("expense", "pay_plan") or not self.pending_receipts:
+        if self.data.get("mode") not in ("expense", "pay_plan"):
             return 0
-        if len(self.pending_receipts) != 1:
-            self.pending_receipts = []
-            self.pending_receipts_at = None
-            self.persist()
-            return -1
-        self.data["receipts"] = [*self.data.get("receipts", []), self.pending_receipts[0]]
+        if not self.pending_receipts and not (
+            self.pending_receipt_note and self.data.get("receipts")
+        ):
+            return 0
+        receipts = self.data.setdefault("receipts", [])
+        before = len(receipts)
+        for identifier in self.pending_receipts:
+            if identifier not in receipts:
+                receipts.append(identifier)
+        values = self.data["values"]
+        note = self.combine_notes(values.get("note"), self.pending_receipt_note)
+        values["note"] = note[:4000]
+        if len(note) > 4000:
+            self.data["note_truncated"] = True
         self.pending_receipts = []
         self.pending_receipts_at = None
+        self.pending_receipt_note = ""
         self.persist()
-        return 1
+        return len(receipts) - before
+
+    def receipt_summary(self):
+        count = len(self.data.get("receipts", []))
+        if not count:
+            return ""
+        summary = f"\nФайлов к оплате: {count}"
+        if self.data.get("note_truncated"):
+            summary += "\nВ примечание поместились только первые 4000 символов."
+        return summary
 
     def ensure_categories(self):
         if self.db.scalar(select(Category.id).limit(1)) is None:
@@ -445,6 +483,9 @@ class Conversation:
                     f"Категория оплаты: {cat}\n"
                     f"Будет оплачено: {rub(s.money(after))}"
                 )
+                text += self.receipt_summary()
+                if v.get("note"):
+                    text += "\nПримечание: " + v["note"]
                 if self.data.get("keep_closed"):
                     return message(
                         text + "\nПлан останется финализированным. Остаток в прогнозе — 0 ₽.",
@@ -454,7 +495,7 @@ class Conversation:
                             [self.cb("Отменить ввод", "cancel")],
                         ],
                     )
-                text += f" · Осталось: {rub(s.money(remaining))}"
+                text += f"\nОсталось: {rub(s.money(remaining))}"
                 rows = [
                     [self.cb("Сохранить оплату", "planpay:open")],
                     [self.cb("Сохранить и финализировать", "planpay:finalize")],
@@ -469,6 +510,7 @@ class Conversation:
                     else "Сохранить расход?"
                 )
                 text = f"{heading}\n{v['description']}\nОплачено: {rub(v['amount'])} · {v['paid_on']}\n{cat}\n{v.get('note', '')}"
+                text += self.receipt_summary()
                 if self.data.get("ai_suggested"):
                     text += "\n\nЧерновик подготовлен с ИИ. Проверьте сумму, дату и категорию."
                 if self.data["mode"] == "expense":
@@ -550,6 +592,11 @@ class Conversation:
             )
         elif step in ("description", "title", "note"):
             value = "" if step == "note" and text == "-" else text
+            if step == "note" and self.data.get("receipts"):
+                if self.data.get("review_field"):
+                    self.data.pop("note_truncated", None)
+                else:
+                    value = self.combine_notes(v.get("note"), value)
             if (not value and step != "note") or len(value) > (4000 if step == "note" else 500):
                 raise s.DomainError("Слишком длинный или пустой текст.")
             v[step] = value
@@ -1017,57 +1064,70 @@ def process_update(db, allowed_ids, update, ai=None):
     def run():
         conversation = Conversation(db, APP_SCOPE, ai=ai, chat_id=telegram_user_id)
         try:
+            forwarded = bool(msg.get("forward_origin") or msg.get("forward_from"))
+            payment = conversation.data.get("mode") in ("expense", "pay_plan")
             if callback:
                 reply = conversation.callback(callback.get("data", ""))
             elif text := msg.get("text", ""):
-                reply = (
-                    conversation.command(text) if text.startswith("/") else conversation.input(text)
-                )
-                attached = conversation.attach_pending_receipts()
-                if attached == 1:
-                    reply["text"] = (
-                        "Документ прикрепится при сохранении оплаты.\n" + reply["text"]
-                    )
-                elif attached == -1:
-                    reply["text"] = (
-                        "В чате несколько новых документов. "
-                        "Оставила их во входящих для отдельного распределения.\n"
-                        + reply["text"]
+                if forwarded and (payment or not conversation.data):
+                    conversation.collect_receipt(note=text)
+                    if conversation.pending_receipts or conversation.data.get("receipts"):
+                        reply = message("Добавила комментарий к файлам.")
+                    else:
+                        reply = message(
+                            "Перешлите файлы в течение минуты, чтобы добавить к ним комментарий."
+                        )
+                elif forwarded:
+                    reply = conversation.prompt()
+                else:
+                    reply = (
+                        conversation.command(text)
+                        if text.startswith("/")
+                        else conversation.input(text)
                     )
             elif msg.get("document") or msg.get("photo"):
                 receipt = msg.get("stored_document_id")
-                caption = msg.get("caption", "")
-                if (
-                    receipt
-                    and not conversation.data
-                    and extract_leading_payment(caption, s.today())["is_expense"]
-                ):
-                    conversation.pending_receipts = []
-                    conversation.pending_receipts_at = None
-                    reply = conversation.quick_expense(caption)
-                elif (
-                    receipt
-                    and not caption
-                    and conversation.data.get("mode") in ("expense", "pay_plan")
-                ):
-                    reply = conversation.prompt()
-                elif receipt and not caption and not conversation.data:
-                    conversation.hold_receipt_for_next_payment(receipt)
-                    reply = message(
-                        "Документ сохранён. Если сейчас отправите сумму и описание оплаты, "
-                        "прикреплю его к этой оплате."
-                    )
-                else:
+                if not receipt or (conversation.data and not payment):
                     return {"chat_id": telegram_user_id, "messages": [], "callback_query_id": None}
-                if conversation.data.get("mode") in ("expense", "pay_plan"):
-                    conversation.data["receipts"] = [
-                        *conversation.data.get("receipts", []),
-                        receipt,
-                    ]
-                    conversation.persist()
-                    reply["text"] = "Чек прикрепится при сохранении оплаты.\n" + reply["text"]
+                caption = (msg.get("caption") or "").strip()
+                # A contractor's caption may start with a quantity or invoice number.
+                quick = (
+                    not forwarded
+                    and not payment
+                    and extract_leading_payment(caption, s.today())["is_expense"]
+                )
+                first = not conversation.pending_receipts and not conversation.data.get("receipts")
+                conversation.collect_receipt(receipt, "" if quick else caption)
+                if quick:
+                    reply = conversation.quick_expense(caption)
+                elif not first:
+                    conversation.attach_pending_receipts()
+                    return {
+                        "chat_id": telegram_user_id,
+                        "messages": [],
+                        "callback_query_id": None,
+                        "receipt_handled": True,
+                    }
+                elif payment:
+                    conversation.attach_pending_receipts()
+                    reply = conversation.prompt()
+                    reply["text"] = "Файл прикрепится при сохранении оплаты.\n" + reply["text"]
+                else:
+                    reply = message(
+                        "Файл сохранён. В течение 10 минут отправьте сумму и описание оплаты. "
+                        "Прикреплю все файлы и добавлю подписи в примечание. "
+                        "/cancel — оставить файлы во входящих."
+                    )
             else:
                 reply = message("Поддерживаются текст, PDF, изображения, DOCX и XLSX.")
+            attached = conversation.attach_pending_receipts()
+            if attached:
+                prefix = (
+                    "Чек прикрепится при сохранении оплаты."
+                    if attached == 1
+                    else f"К оплате будет прикреплено файлов: {attached}."
+                )
+                reply["text"] = prefix + "\n" + reply["text"]
         except (s.DomainError, ValidationError) as error:
             text = (
                 str(error)

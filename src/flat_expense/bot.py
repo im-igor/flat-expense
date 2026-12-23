@@ -162,6 +162,7 @@ async def run():
                     elif (
                         data.get("message", {}).get("stored_document_id")
                         and not payload["messages"]
+                        and not payload.get("receipt_handled")
                     ):
                         payload["messages"].append(
                             {"text": "Документ сохранён. Распределите его при входе в журнал."}
