@@ -691,9 +691,14 @@ function documentRow(item, inbox=false) {
   return `<li class="document-row"><div class="document-info"><strong>${esc(item.filename)}</strong><small>${esc(source)} · ${fileSize(item.size_bytes)}${item.note?' · '+esc(item.note):''}</small></div><div class="document-actions"><button type="button" class="text-button" data-action="open-document" data-id="${item.id}">${item.previewable?'Открыть':'Скачать'}</button>${inbox?'<button type="button" class="text-button" data-action="attach-document" data-id="'+item.id+'">Прикрепить</button>':''}<button type="button" class="text-button danger-text" data-action="delete-document" data-id="${item.id}">Удалить</button></div></li>`;
 }
 function documentButton(kind, item) {
-  if (!item.document_count) return '';
-  const label=`Документы: ${item.document_count}`;
-  return `<button type="button" class="document-button" data-action="quick-documents" data-kind="${kind}" data-id="${item.id}" aria-label="${label}" title="${label}">📎 ${item.document_count}</button>`;
+  const paymentCount=kind==='plan'
+    ? paymentsFor(item).reduce((sum,payment)=>sum+(payment.document_count||0),0) : 0;
+  const count=(item.document_count||0)+paymentCount;
+  if (!count) return '';
+  const label=kind==='plan'
+    ? `Документы: ${count} (план — ${item.document_count||0}, оплаты — ${paymentCount})`
+    : `Документы: ${count}`;
+  return `<button type="button" class="document-button" data-action="quick-documents" data-kind="${kind}" data-id="${item.id}" aria-label="${label}" title="${label}">📎 ${count}</button>`;
 }
 function documentQuickRow(item) {
   const source=item.source==='forwarded'?'переслано из Telegram':item.source==='telegram'?'Telegram':'веб';
@@ -868,6 +873,24 @@ async function saveDocumentMove() {
   $('#document-move-dialog').close();
   if(documentMove===move)documentMove=null;
 }
+function quickDocumentGroups(kind, documents) {
+  if(!documents.length)return '<p class="document-empty">Документы не найдены.</p>';
+  const list=files=>`<ul class="document-list">${files.map(documentQuickRow).join('')}</ul>`;
+  if(kind==='expense')return list(documents);
+  const groups=new Map();
+  for(const file of documents){
+    if(!groups.has(file.expense_id))groups.set(file.expense_id,[]);
+    groups.get(file.expense_id).push(file);
+  }
+  const payments=new Map(state.expenses.map(payment=>[payment.id,payment]));
+  return Array.from(groups,([id,files])=>{
+    const payment=payments.get(id);
+    const title=payment
+      ? `Оплата от ${dateLabel(payment.paid_on)} · ${rub(payment.amount)} · ${esc(payment.description)}`
+      : id?'Оплата':'Документы плана';
+    return `<section><h3>${title} · ${files.length}</h3>${list(files)}</section>`;
+  }).join('');
+}
 async function openDocumentList(kind, identifier) {
   const item=(kind==='expense'?state.expenses:state.plans).find(value=>value.id===identifier);
   if (!item) throw new Error('Запись не найдена. Обновите список.');
@@ -876,8 +899,10 @@ async function openDocumentList(kind, identifier) {
   panel.innerHTML='<div class="document-dialog-body"><p class="muted">Загружаю документы…</p></div>';
   dialog.showModal();
   try {
-    const documents=await request(`/v1/${kind==='expense'?'expenses':'plans'}/${identifier}/documents`);
-    panel.innerHTML=`<div class="document-dialog-body"><ul class="document-list">${documents.length?documents.map(documentQuickRow).join(''):'<li class="document-empty">Документы не найдены.</li>'}</ul><div class="form-actions"><button type="button" class="button secondary" data-action="close-document-list">Закрыть</button></div></div>`;
+    const documents=await request(kind==='plan'
+      ? `/v1/plans/${identifier}/documents?include_payments=true`
+      : `/v1/expenses/${identifier}/documents`);
+    panel.innerHTML=`<div class="document-dialog-body">${quickDocumentGroups(kind,documents)}<div class="form-actions"><button type="button" class="button secondary" data-action="close-document-list">Закрыть</button></div></div>`;
   } catch(error) { panel.innerHTML=`<div class="document-dialog-body"><p class="form-error">${esc(error.message)}</p></div>`; }
 }
 function documentContentType(file) {

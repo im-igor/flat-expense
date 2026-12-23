@@ -374,12 +374,23 @@ def add_document(
 
 
 def list_documents(
-    db: Session, owner: int, target_type: str | None = None, target_id: str | None = None
+    db: Session,
+    owner: int,
+    target_type: str | None = None,
+    target_id: str | None = None,
+    *,
+    include_payments: bool = False,
 ):
     query = select(Document).options(defer(Document.content))
     if target_type is not None:
         document_target(db, owner, target_type, target_id)
-        query = query.where(getattr(Document, target_type + "_id") == target_id)
+        target = getattr(Document, target_type + "_id") == target_id
+        if target_type == "plan" and include_payments:
+            payments = select(Expense.id).where(
+                Expense.plan_id == target_id, Expense.deleted.is_(False)
+            )
+            target = target | Document.expense_id.in_(payments)
+        query = query.where(target)
     else:
         query = query.where(Document.expense_id.is_(None), Document.plan_id.is_(None))
     return [

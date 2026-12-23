@@ -350,8 +350,10 @@ def create_app(config: Settings | None = None, sessions=None):
         return s.plan_view(db, s.owned(db, Plan, owner, identifier))
 
     @app.get("/v1/plans/{identifier}/documents")
-    def plan_documents(identifier: str, owner=Depends(actor), db=Depends(session)):
-        return s.list_documents(db, owner, "plan", identifier)
+    def plan_documents(
+        identifier: str, include_payments: bool = False, owner=Depends(actor), db=Depends(session)
+    ):
+        return s.list_documents(db, owner, "plan", identifier, include_payments=include_payments)
 
     @app.post("/v1/plans/{identifier}/documents")
     async def upload_plan_document(
