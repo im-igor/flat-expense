@@ -302,6 +302,8 @@ def test_ledger_shows_paid_values_missing_budgets_and_filtered_summary(browser):
     assert "function ledgerSummary(rows)" in asset
     assert "function ledgerBalance(rows)" in asset
     assert "Оплачено до сегодня" in asset
+    assert "Остаток по плану</span><strong>${rub(summary.remaining)}</strong>" in asset
+    assert "На ${dateLabel(state.today)}" in asset
     assert "Экономия" in asset and "Перерасход" in asset
     assert "['paid','overpaid','finalized'].includes(row.item.payment_status)" in asset
     assert "Итоги отображённых строк" in asset
@@ -321,7 +323,7 @@ def test_documents_from_telegram_open_a_distribution_dialog(browser):
     assert 'id="document-list-dialog"' in page
     assert "function openDocumentInbox()" in asset
     assert "function attachInboxDocument(identifier)" in asset
-    assert "function documentButton(kind, item)" in asset
+    assert "function documentButton(kind, item, card=false)" in asset
     assert "Комментарий из Telegram" in asset
     assert "item.note" in asset
 

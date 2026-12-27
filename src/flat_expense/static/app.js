@@ -495,13 +495,26 @@ function ledgerRowMarkup(kind,item) {
   return `<tr class="${item.archived?'inactive-row':closed?'paid-row':''}"><td class="ledger-select-cell">${select}</td><td class="date-cell">${editableValue('plan',item,'due_month',monthLabel(item.due_month))}</td><td>${editableValue('plan',item,'category1',first||'Без категории')}</td>${categoryCell('plan',item)}<td>${editableValue('plan',item,'title',item.title,'table-main')}${toggle}${documentButton('plan',item)}</td>${planCell}<td class="num">${editableValue('plan',item,'agreed',item.agreed===null?'—':rub(item.agreed))}</td><td class="num bold-num">${rub(item.paid_amount)}</td><td class="num bold-num">${item.remaining_amount===null?'Не оценено':rub(item.remaining_amount)}</td><td>${planStatus(item)}</td><td>${editableValue('plan',item,'note',item.note||'—','table-note')}</td><td class="ledger-actions">${actions}</td></tr>${details}`;
 }
 function ledgerSummary(rows) {
-  let paid=0n,plan=0n;
-  rows.forEach(row=>{
-    if(row.kind==='expense'||row.item.archived)return;
-    else if(row.kind==='loan'){plan+=cents(row.item.total);if(row.item.payment_date<=state.today)paid+=cents(row.item.total);}
-    else {plan+=cents(row.item.planned_amount);for(const e of paymentsFor(row.item))if(e.paid_on<=state.today)paid+=cents(e.amount);}
-  });
-  return {paid,plan};
+  let paid=0n, plan=0n, remaining=0n;
+  for(const {kind,item} of rows){
+    if(kind==='expense'||item.archived)continue;
+    if(kind==='loan'){
+      const amount=cents(item.total);
+      plan+=amount;
+      if(item.payment_date<=state.today)paid+=amount;
+      else remaining+=amount;
+      continue;
+    }
+    const budget=cents(item.planned_amount);
+    let paidToDate=0n;
+    for(const payment of paymentsFor(item)){
+      if(payment.paid_on<=state.today)paidToDate+=cents(payment.amount);
+    }
+    plan+=budget;
+    paid+=paidToDate;
+    if(item.payment_status!=='finalized'&&paidToDate<budget)remaining+=budget-paidToDate;
+  }
+  return {paid,plan,remaining};
 }
 function ledgerBalance(rows) {
   let plan=0n, fact=0n, count=0;
@@ -573,7 +586,13 @@ function renderLedger() {
   $('#view-ledger').innerHTML=`<article class="card"><div class="toolbar"><label class="screen-reader" for="ledger-search">Поиск</label><input id="ledger-search" type="search" placeholder="Найти оплату или план" value="${esc(f.search)}" maxlength="200"><label class="screen-reader" for="ledger-category1">Категория 1</label><select id="ledger-category1" aria-label="Категория 1"><option value="">Категории планов</option>${roots.map(category=>`<option value="${esc(category.id)}" ${category.id===f.category1?'selected':''}>${esc(category.name)}</option>`).join('')}<option value="${LOAN_CATEGORY_ID}" ${f.category1===LOAN_CATEGORY_ID?'selected':''}>Заём</option></select><label class="screen-reader" for="ledger-category2">Категория 2</label><select id="ledger-category2" aria-label="Категория 2" ${f.category1?'':'disabled'}><option value="">Подкатегории планов</option>${children.map(category=>`<option value="${esc(category.id)}" ${category.id===f.category2?'selected':''}>${esc(category.name)}</option>`).join('')}</select><label class="filter-label"><input type="checkbox" id="ledger-loan" ${f.loan?'checked':''}>＋ заём</label><label class="filter-label" title="Открытые планы с месяцем раньше текущего"><input type="checkbox" id="ledger-overdue" ${f.overdue?'checked':''}>Неоплаченные из прошлого · ${rub(pastUnpaid.amount)}${pastUnpaid.unpriced?` + ${pastUnpaid.unpriced} без оценки`:''}</label><label class="screen-reader" for="ledger-month">Месяц</label><input id="ledger-month" type="month" value="${f.month}"><label class="filter-label"><input type="checkbox" id="ledger-inactive" ${f.inactive?'checked':''}>Показать удалённые и архивные</label></div>
   ${ledgerBulkControls(rows)}
 
-  <div class="ledger-summary"><div><span>Итоги отображённых строк</span><small>${f.overdue?'Только неоплаченные планы из прошлых месяцев':f.loan?'С учётом взносов по займу':'Без взносов по займу'}</small></div><div><span>Оплачено до сегодня</span><strong>${rub(summary.paid)}</strong></div><div><span>План</span><strong>${rub(summary.plan)}</strong></div><div><span>${balanceLabel}</span><strong class="${balance.difference<0n?'ledger-overrun':''}">${balance.count?balanceValue:'—'}</strong><small>${balance.count?`План ${rub(balance.plan)} − факт ${rub(balance.fact)} · ${plural(balance.count,'завершённая позиция','завершённые позиции','завершённых позиций')}`:'Нет завершённых позиций'}</small></div></div>
+  <div class="ledger-summary">
+    <div><span>Итоги отображённых строк</span><small>${f.overdue?'Только неоплаченные планы из прошлых месяцев':f.loan?'С учётом взносов по займу':'Без взносов по займу'}</small></div>
+    <div><span>Оплачено до сегодня</span><strong>${rub(summary.paid)}</strong></div>
+    <div><span>План</span><strong>${rub(summary.plan)}</strong></div>
+    <div><span>Остаток по плану</span><strong>${rub(summary.remaining)}</strong><small>На ${dateLabel(state.today)}</small></div>
+    <div><span>${balanceLabel}</span><strong class="${balance.difference<0n?'ledger-overrun':''}">${balance.count?balanceValue:'—'}</strong><small>${balance.count?`План ${rub(balance.plan)} − факт ${rub(balance.fact)} · ${plural(balance.count,'завершённая позиция','завершённые позиции','завершённых позиций')}`:'Нет завершённых позиций'}</small></div>
+  </div>
   ${visible.length?`<div class="table-scroll"><table class="ledger-table"><thead><tr><th><span class="screen-reader">Выбрать план</span></th><th>Дата</th><th>Категория 1</th><th>Категория 2</th><th class="ledger-description">Описание</th><th class="num">План</th><th class="num">Согласовано</th><th class="num">Оплачено</th><th class="num">Осталось</th><th>Состояние</th><th class="ledger-note">Примечание</th><th></th></tr></thead><tbody>${body}</tbody></table></div>`:empty('Записи не найдены','Измените фильтры или добавьте первую оплату.','new-expense','Записать оплату')}
   ${pagination('ledger',rows.length,state.ledgerPage,'оплачено до сегодня '+rub(summary.paid)+' · план '+rub(summary.plan),pages.length)}<p class="small-summary">Все строки отсортированы по возрастанию даты. Страница заканчивается только между месяцами, поэтому число строк на странице может отличаться. Итоги сгруппированы по месяцу и категории плана. Факт по датам платежей доступен в обзоре, по категориям оплат — в разделе <a href="#categories">«Категории»</a>. Нажмите «Оплаты», чтобы увидеть историю.</p></article>`;
 }
